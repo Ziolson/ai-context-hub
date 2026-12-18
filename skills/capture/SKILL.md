@@ -6,6 +6,7 @@ description: >
   strongest possible guardrail (deterministic check first, concise rule last)
   while pruning stale rules.
 ---
+<!-- managed-by: ai-context-hub -->
 
 # Capture (Compound Learning Loop)
 

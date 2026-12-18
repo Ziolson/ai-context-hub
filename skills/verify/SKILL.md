@@ -5,6 +5,7 @@ description: >
   committing. Runs deterministic checks, audits the git diff against universal
   domain failure-mode checklists, and triggers fresh-context review on objective thresholds.
 ---
+<!-- managed-by: ai-context-hub -->
 
 # Verify (Independent Review & Evidence Gate)
 

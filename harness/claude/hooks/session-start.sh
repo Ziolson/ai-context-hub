@@ -3,7 +3,7 @@
 # Records the starting HEAD commit for the current session inside the git
 # directory (worktree-safe) so stop-verify.sh catches both uncommitted edits
 # and commits created by the agent during the session.
-# Preserves existing base/attempt state across `compact` and `resume` events.
+# Preserves existing base/attempt/cache state across `compact` and `resume` events.
 
 set -euo pipefail
 
@@ -49,8 +49,10 @@ fi
 SOURCE="$(extract_json_string "source")"
 BASE_FILE="$STATE_DIR/base-$SESSION_KEY"
 ATTEMPTS_FILE="$STATE_DIR/attempts-$SESSION_KEY"
+LAST_GREEN_FILE="$STATE_DIR/last-green-$SESSION_KEY"
+RED_ACK_FILE="$STATE_DIR/red-ack-$SESSION_KEY"
 
-# Never reset the session baseline or retry counter on compaction or resume
+# Never reset the session baseline, retry counter, or cache on compaction or resume
 if { [ "$SOURCE" = "compact" ] || [ "$SOURCE" = "resume" ]; } && [ -f "$BASE_FILE" ]; then
   exit 0
 fi
@@ -62,4 +64,5 @@ else
 fi
 
 printf '0\n' > "$ATTEMPTS_FILE"
+rm -f -- "$LAST_GREEN_FILE" "$RED_ACK_FILE"
 exit 0

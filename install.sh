@@ -163,13 +163,29 @@ is_v1_global_rule() {
   [ -f "$file" ] && grep -qE '(Spec-Driven Development \(SDD\)|docs/workflows/spec-driven-development\.md|\.agents/rules/global-rules\.md)' "$file"
 }
 
+SKILL_MARKER="<!-- managed-by: ai-context-hub -->"
+LAST_COPIED_SKILLS=0
+LAST_SKIPPED_SKILLS=0
+
+is_managed_skill_dir() {
+  local dir="$1"
+  [ ! -L "$dir" ] && [ -d "$dir" ] && [ -f "$dir/SKILL.md" ] && [ ! -L "$dir/SKILL.md" ] || return 1
+  MARKER="$SKILL_MARKER" awk '
+    BEGIN { m = ENVIRON["MARKER"]; found = 0 }
+    { line = $0; sub(/\r$/, "", line); if (line == m) { found = 1; exit 0 } }
+    END { exit !found }
+  ' < "$dir/SKILL.md"
+}
+
 copy_skills() {
   local dest_dir="$1"
   mkdir -p -- "$dest_dir"
+  LAST_COPIED_SKILLS=0
+  LAST_SKIPPED_SKILLS=0
 
   # Remove only verified legacy v1 skill directories; never touch user-authored skills
   for legacy in "${LEGACY_SKILLS[@]}"; do
-    if [ -d "$dest_dir/$legacy" ] && is_v1_skill_dir "$dest_dir/$legacy"; then
+    if [ ! -L "$dest_dir/$legacy" ] && [ -d "$dest_dir/$legacy" ] && is_v1_skill_dir "$dest_dir/$legacy"; then
       rm -rf -- "$dest_dir/$legacy"
     fi
   done
@@ -178,10 +194,29 @@ copy_skills() {
     if [ -d "$skill_dir" ]; then
       local skill_name
       skill_name="$(basename -- "$skill_dir")"
-      rm -rf -- "$dest_dir/$skill_name"
-      cp -R -- "$skill_dir" "$dest_dir/$skill_name"
+      if [ -e "$dest_dir/$skill_name" ] || [ -L "$dest_dir/$skill_name" ]; then
+        if is_managed_skill_dir "$dest_dir/$skill_name"; then
+          rm -rf -- "$dest_dir/$skill_name"
+          cp -R -- "$skill_dir" "$dest_dir/$skill_name"
+          LAST_COPIED_SKILLS=$((LAST_COPIED_SKILLS + 1))
+        else
+          LAST_SKIPPED_SKILLS=$((LAST_SKIPPED_SKILLS + 1))
+          echo "  -> Warning: skipped '$dest_dir/$skill_name' (existing symlink or unmanaged skill without '$SKILL_MARKER'; remove old pre-marker hub skill if you want auto-updates)." >&2
+        fi
+      else
+        cp -R -- "$skill_dir" "$dest_dir/$skill_name"
+        LAST_COPIED_SKILLS=$((LAST_COPIED_SKILLS + 1))
+      fi
     fi
   done
+}
+
+format_skill_summary() {
+  if [ "$LAST_SKIPPED_SKILLS" -gt 0 ]; then
+    printf '%s skills (%s skipped)' "$LAST_COPIED_SKILLS" "$LAST_SKIPPED_SKILLS"
+  else
+    printf '%s skills' "$LAST_COPIED_SKILLS"
+  fi
 }
 
 # Inspect an AGENTS.md file for managed markers (CRLF-safe, stdin-fed to avoid awk operand hazards).
@@ -243,7 +278,8 @@ sync_managed_agents_md() {
 ## Project-Specific Context
 
 ### Verification & Run Commands
-- Full check script: `<fill in — shared with .ai-hub-verify and CI>`
+- Fast local check (<60 s, for .ai-hub-verify): `<fill in>`
+- Full CI suite: `<fill in>`
 - Targeted test: `<fill in>`
 - Build / Static Check: `<fill in>`
 - Run / Smoke Check: `<fill in if applicable>`
@@ -422,7 +458,7 @@ install_codex_global() {
   echo "Installing Codex globally into $codex_home and $skills_dir ..."
   sync_managed_agents_md "$codex_home/AGENTS.md" "false"
   copy_skills "$skills_dir"
-  echo "  -> Updated $codex_home/AGENTS.md and installed $(ls -1 "$HUB_DIR/skills" | wc -l | tr -d ' ') skills in $skills_dir."
+  echo "  -> Updated $codex_home/AGENTS.md and installed $(format_skill_summary) in $skills_dir."
 }
 
 install_codex() {
@@ -454,7 +490,7 @@ install_codex() {
   fi
 
   copy_skills "$TARGET_DIR/.agents/skills"
-  echo "  -> Installed $(ls -1 "$HUB_DIR/skills" | wc -l | tr -d ' ') skills in .agents/skills/."
+  echo "  -> Installed $(format_skill_summary) in .agents/skills/."
 }
 
 install_antigravity() {
@@ -484,7 +520,7 @@ install_antigravity() {
   fi
 
   copy_skills "$TARGET_DIR/.agents/skills"
-  echo "  -> Installed $(ls -1 "$HUB_DIR/skills" | wc -l | tr -d ' ') skills in .agents/skills/."
+  echo "  -> Installed $(format_skill_summary) in .agents/skills/."
 }
 
 install_claude() {
@@ -524,7 +560,8 @@ EOF
 <!-- Core operating rules are auto-loaded from .claude/rules/ai-context-hub.md -->
 
 ## Verification & Run Commands
-- Full check script: `<fill in — shared with .ai-hub-verify and CI>`
+- Fast local check (<60 s, for .ai-hub-verify): `<fill in>`
+- Full CI suite: `<fill in>`
 - Targeted test: `<fill in>`
 - Build / Static Check: `<fill in>`
 - Run / Smoke Check: `<fill in if applicable>`
@@ -561,7 +598,7 @@ EOF
     merge_claude_settings "$TARGET_DIR/.claude/settings.json"
   fi
 
-  echo "  -> Installed Claude Code reviewer subagent and $(ls -1 "$HUB_DIR/skills" | wc -l | tr -d ' ') skills."
+  echo "  -> Installed Claude Code reviewer subagent and $(format_skill_summary)."
 }
 
 install_cursor() {
@@ -598,7 +635,7 @@ EOF
   fi
 
   copy_skills "$TARGET_DIR/.cursor/skills"
-  echo "  -> Installed $(ls -1 "$HUB_DIR/skills" | wc -l | tr -d ' ') skills in .cursor/skills/."
+  echo "  -> Installed $(format_skill_summary) in .cursor/skills/."
 }
 
 case "$TOOL" in

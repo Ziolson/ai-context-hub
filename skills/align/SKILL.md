@@ -5,6 +5,7 @@ description: >
   requirements are ambiguous, trade-offs matter, or starting a Large
   multi-session feature that needs a lean spec.md and living progress.md.
 ---
+<!-- managed-by: ai-context-hub -->
 
 # Align (Discovery & Lean Scoping)
 
