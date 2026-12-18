@@ -754,10 +754,12 @@ else
 fi
 git -C "$PROT_REPO" checkout -- app.txt
 
-# Working-tree edit to ./.swiftlint.yml -> blocked (exit 2)
+# Working-tree edit to ./.swiftlint.yml -> Stop #1 warns with "DO NOT revert it" (exit 2),
+# Stop #2 with same diff hands back cleanly for manual review (exit 0 + systemMessage)
 echo "disable: all" >> "$PROT_REPO/.swiftlint.yml"
 set +e
 PROT_WT_OUT="$(cd "$PROT_REPO" && printf '{"session_id":"prot-wt"}' | "$STOP_HOOK" 2>&1)"; RC_PWT=$?
+PROT_WT_HANDOFF="$(cd "$PROT_REPO" && printf '{"session_id":"prot-wt"}' | "$STOP_HOOK" 2>/dev/null)"; RC_PWT2=$?
 set -e
 git -C "$PROT_REPO" checkout -- .swiftlint.yml
 
@@ -792,14 +794,15 @@ set +e
 (cd "$PROT_REPO" && printf '{"session_id":"prot-del"}' | "$STOP_HOOK") >/dev/null 2>&1; RC_PDEL=$?
 set -e
 
-if [ "$RC_PWT" -eq 2 ] && grep -q ".swiftlint.yml" <<< "$PROT_WT_OUT" \
+if [ "$RC_PWT" -eq 2 ] && grep -q ".swiftlint.yml" <<< "$PROT_WT_OUT" && grep -q "DO NOT revert it" <<< "$PROT_WT_OUT" \
+  && [ "$RC_PWT2" -eq 0 ] && grep -q "Review the diff and commit manually" <<< "$PROT_WT_HANDOFF" \
   && [ "$RC_PIDX" -eq 2 ] && grep -q ".swiftlint.yml" <<< "$PROT_IDX_OUT" \
   && [ "$RC_PMV" -eq 2 ] && grep -q ".swiftlint.yml" <<< "$PROT_MV_OUT" \
   && [ "$RC_PCM" -eq 2 ] && grep -q ".github/workflows/ci.yml" <<< "$PROT_CM_OUT" \
   && [ "$RC_PDEL" -eq 2 ]; then
-  pass ".ai-hub-protected blocks working-tree, staged-only, git-mv rename, and committed edits (incl. trailing-slash dirs) and resists deletion"
+  pass ".ai-hub-protected warns without forcing revert, hands off cleanly on 2nd stop, and blocks staged/rename/committed edits"
 else
-  fail ".ai-hub-protected failed (wt=$RC_PWT, idx=$RC_PIDX, mv=$RC_PMV, cm=$RC_PCM, del=$RC_PDEL)"
+  fail ".ai-hub-protected failed (wt=$RC_PWT, wt2=$RC_PWT2, idx=$RC_PIDX, mv=$RC_PMV, cm=$RC_PCM, del=$RC_PDEL)"
 fi
 
 echo ""

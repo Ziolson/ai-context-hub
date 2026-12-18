@@ -64,6 +64,7 @@ BASE_FILE="$STATE_DIR/base-$SESSION_KEY"
 ATTEMPTS_FILE="$STATE_DIR/attempts-$SESSION_KEY"
 LAST_GREEN_FILE="$STATE_DIR/last-green-$SESSION_KEY"
 RED_ACK_FILE="$STATE_DIR/red-ack-$SESSION_KEY"
+PROT_WARNED_FILE="$STATE_DIR/prot-warned-$SESSION_KEY"
 METRICS_LOG="$STATE_DIR/metrics.log"
 
 MAX_ATTEMPTS="${AI_HUB_MAX_VERIFY_ATTEMPTS:-3}"
@@ -204,6 +205,32 @@ handle_failure() {
   fi
 }
 
+handle_protected_match() {
+  local files="$1"
+  rm -f -- "$LAST_GREEN_FILE"
+
+  if [ -n "$FINGERPRINT" ] && [ -f "$PROT_WARNED_FILE" ] && [ "$(tr -d '\r\n' < "$PROT_WARNED_FILE" || true)" = "$FINGERPRINT" ]; then
+    # Agent kept the change intentionally after the 1st warning: hand back cleanly for user review/commit
+    rm -f -- "$PROT_WARNED_FILE"
+    printf '0\n' > "$ATTEMPTS_FILE"
+    printf '%s\n' "$FINGERPRINT" > "$RED_ACK_FILE"
+    log_metric "protected-handoff" "1"
+    local handoff_msg="Protected check/config file(s) modified ($files). Review the diff and commit manually if intended, then start a fresh session."
+    echo "$handoff_msg" >&2
+    emit_system_message "$handoff_msg"
+    exit 0
+  fi
+
+  if [ -n "$FINGERPRINT" ]; then
+    printf '%s\n' "$FINGERPRINT" > "$PROT_WARNED_FILE"
+  fi
+  log_metric "protected-block" "1"
+  echo "Protected check/config file(s) modified during session: $files." >&2
+  echo "If the user did NOT explicitly ask for this change, revert it." >&2
+  echo "If the user DID explicitly ask for it, DO NOT revert it — stop, summarize the diff, and ask the user to review and commit it manually." >&2
+  exit 2
+}
+
 # Detect changes: dirty working tree OR commits since SessionStart base HEAD
 WORKTREE_DIRTY=false
 if [ -n "$(git -C "$REPO_ROOT" status --porcelain)" ]; then
@@ -228,7 +255,7 @@ fi
 if [ "$WORKTREE_DIRTY" = false ] && [ "$COMMITS_CHANGED" = false ]; then
   # Clear stale retry/cache state when returning to a clean, unchanged repo
   printf '0\n' > "$ATTEMPTS_FILE"
-  rm -f -- "$RED_ACK_FILE" "$LAST_GREEN_FILE"
+  rm -f -- "$RED_ACK_FILE" "$LAST_GREEN_FILE" "$PROT_WARNED_FILE"
   exit 0
 fi
 
@@ -378,7 +405,7 @@ PY
   fi
 
   if [ -n "$MATCHED_PROTECTED" ]; then
-    handle_failure "Verification blocked: protected check/config file(s) modified during session: $MATCHED_PROTECTED"
+    handle_protected_match "$MATCHED_PROTECTED"
   fi
 fi
 
@@ -401,7 +428,7 @@ fi
 
 # Verification passed: reset retry counter, cache green fingerprint, and advance base if clean
 printf '0\n' > "$ATTEMPTS_FILE"
-rm -f -- "$RED_ACK_FILE"
+rm -f -- "$RED_ACK_FILE" "$PROT_WARNED_FILE"
 if [ -n "$FINGERPRINT" ]; then
   printf '%s\n' "$FINGERPRINT" > "$LAST_GREEN_FILE"
 fi

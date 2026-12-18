@@ -35,10 +35,11 @@ Local deny rules and Stop hooks exist only in Claude Code; for **Antigravity, Co
 - **CI workflow** running the full verification suite as a required check on every PR, paired with **branch protection** on `main` (blocks direct pushes and unverified merges).
 - **`.github/CODEOWNERS`** (or VCS equivalent) protecting `.ai-hub-verify`, `.ai-hub-protected`, `.claude/`, CI workflows, build manifests, and test/linter configs.
 
-## 5. Optional Claude Code Local Harness (Propose First)
-- Commit `.ai-hub-verify` pointing to the fast incremental check (<60 s).
-- Optionally commit `.ai-hub-protected` listing globs **strictly for pure check/linter/CI config files** (e.g., `.github/workflows/**`, `scripts/check.sh`, linter/test configs — do *not* list daily-edited build manifests like `CMakeLists.txt`, `Cargo.toml`, or `pom.xml`; protect those with `CODEOWNERS`).
-- Add any project-specific irreversible commands (deploy, publish, destructive migrations) to `.claude/settings.json` `permissions.deny`.
+## 5. Optional Claude Code Local Harness (Human-Owned Step)
+Because the Claude harness intentionally blocks agents from editing `.ai-hub-verify`, `.ai-hub-protected`, and `.claude/**` (and `stop-verify.sh` rejects control files added mid-session), **do not write or commit these files yourself** when hooks are active. Instead, draft their exact contents in chat and ask the user to save and commit them before the next session:
+- `.ai-hub-verify` — pointing to the fast incremental check (<60 s).
+- `.ai-hub-protected` *(optional)* — globs **strictly for pure check/linter/CI config files** (e.g., `.github/workflows/**`, `scripts/check.sh`, linter/test configs — do *not* list daily-edited build manifests like `CMakeLists.txt`, `Cargo.toml`, or `pom.xml`; protect those with `CODEOWNERS`).
+- Any project-specific irreversible commands (deploy, publish, destructive migrations) to append to `.claude/settings.json` `permissions.deny`.
 
 ## 6. Verify Clean Run
 Run the fast check, full suite (if local), and smoke check yourself and confirm everything passes cleanly before finishing.

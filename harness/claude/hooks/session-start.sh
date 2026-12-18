@@ -51,6 +51,7 @@ BASE_FILE="$STATE_DIR/base-$SESSION_KEY"
 ATTEMPTS_FILE="$STATE_DIR/attempts-$SESSION_KEY"
 LAST_GREEN_FILE="$STATE_DIR/last-green-$SESSION_KEY"
 RED_ACK_FILE="$STATE_DIR/red-ack-$SESSION_KEY"
+PROT_WARNED_FILE="$STATE_DIR/prot-warned-$SESSION_KEY"
 
 # Never reset the session baseline, retry counter, or cache on compaction or resume
 if { [ "$SOURCE" = "compact" ] || [ "$SOURCE" = "resume" ]; } && [ -f "$BASE_FILE" ]; then
@@ -64,5 +65,5 @@ else
 fi
 
 printf '0\n' > "$ATTEMPTS_FILE"
-rm -f -- "$LAST_GREEN_FILE" "$RED_ACK_FILE"
+rm -f -- "$LAST_GREEN_FILE" "$RED_ACK_FILE" "$PROT_WARNED_FILE"
 exit 0
