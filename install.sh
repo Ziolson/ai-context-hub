@@ -5,7 +5,7 @@ unset CDPATH
 # AI Context Hub v2 Installer
 # Installs compact core rules, self-contained skills, and optional harness files
 # for Antigravity, Claude Code, Codex, and Cursor (Grok Build) without fragile
-# path rewriting, duplicate rule loading, or overwriting project-specific rules.
+# path rewriting, duplicate rule loading, or deleting user-authored files.
 
 resolve_script_dir() {
   local src="$1"
@@ -53,8 +53,8 @@ Targets:
 Options:
   --global            Install Codex globally into \${CODEX_HOME:-\$HOME/.codex}/AGENTS.md and \$HOME/.agents/skills/
                       (supported with 'codex' only; cannot be combined with --target)
-  --with-hooks        Install Claude Code harness: Stop verification hook + baseline permissions.deny
-                      in .claude/settings.json (only if settings.json does not already exist)
+  --with-hooks        Install Claude Code harness: SessionStart + Stop verification hooks and baseline
+                      permissions.deny into .claude/settings.json (merges into existing settings.json)
   --target <dir>      Target project directory (default: current directory)
   -h, --help          Show this help message
 
@@ -142,13 +142,36 @@ LEGACY_SKILLS=(
   "tdd-workflow"
 )
 
+# Signature checks ensure v1 cleanup NEVER deletes a user's custom files sharing common names.
+is_v1_skill_dir() {
+  local dir="$1"
+  local base
+  base="$(basename -- "$dir")"
+  if [ "$base" = "ai-context-hub" ]; then
+    return 0
+  fi
+  [ -f "$dir/SKILL.md" ] && grep -qE '(\.agents/)?(docs/workflows/|rules/global-rules\.md)' "$dir/SKILL.md"
+}
+
+is_v1_cursor_rule() {
+  local file="$1"
+  [ -f "$file" ] && grep -qE '(@\.cursor/context/|@rules/|@docs/workflows/)' "$file"
+}
+
+is_v1_global_rule() {
+  local file="$1"
+  [ -f "$file" ] && grep -qE '(Spec-Driven Development \(SDD\)|docs/workflows/spec-driven-development\.md|\.agents/rules/global-rules\.md)' "$file"
+}
+
 copy_skills() {
   local dest_dir="$1"
   mkdir -p -- "$dest_dir"
 
-  # Remove legacy v1 skills if upgrading an existing installation
+  # Remove only verified legacy v1 skill directories; never touch user-authored skills
   for legacy in "${LEGACY_SKILLS[@]}"; do
-    rm -rf -- "$dest_dir/$legacy"
+    if [ -d "$dest_dir/$legacy" ] && is_v1_skill_dir "$dest_dir/$legacy"; then
+      rm -rf -- "$dest_dir/$legacy"
+    fi
   done
 
   for skill_dir in "$HUB_DIR"/skills/*; do
@@ -220,10 +243,9 @@ sync_managed_agents_md() {
 ## Project-Specific Context
 
 ### Verification & Run Commands
-- Test: `<fill in>`
-- Typecheck: `<fill in>`
-- Lint: `<fill in>`
-- Build: `<fill in>`
+- Full check script: `<fill in — shared with .ai-hub-verify and CI>`
+- Targeted test: `<fill in>`
+- Build / Static Check: `<fill in>`
 - Run / Smoke Check: `<fill in if applicable>`
 
 ### Hidden Invariants & External Constraints
@@ -291,6 +313,100 @@ EOF
   ACTIVE_TMP=""
 }
 
+# Merge baseline permissions.deny and SessionStart/Stop hooks into an existing
+# .claude/settings.json without removing or duplicating user settings.
+merge_claude_settings() {
+  local target_settings="$1"
+  local template_settings="$HUB_DIR/harness/claude/settings.json"
+
+  if [ ! -f "$target_settings" ]; then
+    cp -- "$template_settings" "$target_settings"
+    echo "  -> Installed .claude/settings.json (baseline permissions.deny + SessionStart/Stop hooks)."
+    return 0
+  fi
+
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "  -> Warning: python3 not found; preserved existing .claude/settings.json (merge $template_settings manually)." >&2
+    return 0
+  fi
+
+  ACTIVE_TMP="$(mktemp)"
+  python3 - "$target_settings" "$template_settings" "$ACTIVE_TMP" <<'PY'
+import json, sys
+
+target_path, template_path, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+
+try:
+    with open(target_path, encoding="utf-8") as f:
+        existing = json.load(f)
+except Exception as exc:
+    print(f"Error: existing {target_path} is not valid JSON ({exc}). Fix it before running --with-hooks.", file=sys.stderr)
+    sys.exit(1)
+
+if not isinstance(existing, dict):
+    print(f"Error: existing {target_path} must be a JSON object.", file=sys.stderr)
+    sys.exit(1)
+
+with open(template_path, encoding="utf-8") as f:
+    template = json.load(f)
+
+# 1. Merge permissions.deny (deduplicated, preserving user order)
+perms = existing.setdefault("permissions", {})
+if not isinstance(perms, dict):
+    print(f"Error: 'permissions' in {target_path} must be a JSON object.", file=sys.stderr)
+    sys.exit(1)
+
+deny = perms.setdefault("deny", [])
+if not isinstance(deny, list):
+    print(f"Error: 'permissions.deny' in {target_path} must be a JSON array.", file=sys.stderr)
+    sys.exit(1)
+
+for rule in template.get("permissions", {}).get("deny", []):
+    if rule not in deny:
+        deny.append(rule)
+
+# 2. Merge hooks by event (SessionStart, Stop), avoiding duplicate hook commands
+hooks = existing.setdefault("hooks", {})
+if not isinstance(hooks, dict):
+    print(f"Error: 'hooks' in {target_path} must be a JSON object.", file=sys.stderr)
+    sys.exit(1)
+
+for event_name, tpl_entries in template.get("hooks", {}).items():
+    ev_list = hooks.setdefault(event_name, [])
+    if not isinstance(ev_list, list):
+        print(f"Error: 'hooks.{event_name}' in {target_path} must be a JSON array.", file=sys.stderr)
+        sys.exit(1)
+
+    existing_cmds = set()
+    for entry in ev_list:
+        if isinstance(entry, dict):
+            entry_hooks = entry.get("hooks")
+            if isinstance(entry_hooks, list):
+                for h in entry_hooks:
+                    if isinstance(h, dict) and isinstance(h.get("command"), str):
+                        existing_cmds.add(h["command"])
+
+    for tpl_entry in tpl_entries:
+        tpl_cmds = [
+            h.get("command")
+            for h in tpl_entry.get("hooks", [])
+            if isinstance(h, dict) and isinstance(h.get("command"), str)
+        ]
+        if not any(cmd in existing_cmds for cmd in tpl_cmds):
+            ev_list.append(tpl_entry)
+            existing_cmds.update(tpl_cmds)
+
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(existing, f, indent=2)
+    f.write("\n")
+PY
+
+  cat -- "$ACTIVE_TMP" > "$target_settings"
+  rm -f -- "$ACTIVE_TMP"
+  ACTIVE_TMP=""
+  echo "  -> Merged baseline permissions.deny and SessionStart/Stop hooks into existing .claude/settings.json."
+}
+
 install_codex_global() {
   if [ -z "${HOME:-}" ]; then
     echo "Error: HOME environment variable is not set." >&2
@@ -344,9 +460,19 @@ install_codex() {
 install_antigravity() {
   echo "Installing Antigravity adapter into $TARGET_DIR/.agents/ ..."
 
-  # Clean up legacy v1 layout
-  rm -rf -- "$TARGET_DIR/.agents/docs" "$TARGET_DIR/.agents/rules/practices"
-  rm -f -- "$TARGET_DIR/.agents/AGENTS.md" "$TARGET_DIR/.agents/rules/global-rules.md"
+  # Clean up verified legacy v1 files only
+  if [ -f "$TARGET_DIR/.agents/docs/workflows/spec-driven-development.md" ]; then
+    rm -rf -- "$TARGET_DIR/.agents/docs"
+  fi
+  if [ -d "$TARGET_DIR/.agents/rules/practices" ] && [ -f "$TARGET_DIR/.agents/rules/practices/api-design.md" ] && grep -q 'rules/global-rules\.md' "$TARGET_DIR/.agents/rules/practices/api-design.md"; then
+    rm -rf -- "$TARGET_DIR/.agents/rules/practices"
+  fi
+  if is_v1_global_rule "$TARGET_DIR/.agents/AGENTS.md"; then
+    rm -f -- "$TARGET_DIR/.agents/AGENTS.md"
+  fi
+  if is_v1_global_rule "$TARGET_DIR/.agents/rules/global-rules.md"; then
+    rm -f -- "$TARGET_DIR/.agents/rules/global-rules.md"
+  fi
 
   if has_managed_root_agents; then
     rm -f -- "$TARGET_DIR/.agents/rules/ai-context-hub.md"
@@ -365,9 +491,16 @@ install_claude() {
   echo "Installing Claude Code adapter into $TARGET_DIR/.claude/ ..."
   mkdir -p -- "$TARGET_DIR/.claude/agents"
 
-  # Clean up legacy v1 layout
-  rm -rf -- "$TARGET_DIR/.claude/docs" "$TARGET_DIR/.claude/rules/practices"
-  rm -f -- "$TARGET_DIR/.claude/rules/global-rules.md"
+  # Clean up verified legacy v1 files only
+  if [ -f "$TARGET_DIR/.claude/docs/workflows/spec-driven-development.md" ]; then
+    rm -rf -- "$TARGET_DIR/.claude/docs"
+  fi
+  if [ -d "$TARGET_DIR/.claude/rules/practices" ] && [ -f "$TARGET_DIR/.claude/rules/practices/api-design.md" ] && grep -q 'rules/global-rules\.md' "$TARGET_DIR/.claude/rules/practices/api-design.md"; then
+    rm -rf -- "$TARGET_DIR/.claude/rules/practices"
+  fi
+  if is_v1_global_rule "$TARGET_DIR/.claude/rules/global-rules.md"; then
+    rm -f -- "$TARGET_DIR/.claude/rules/global-rules.md"
+  fi
 
   copy_skills "$TARGET_DIR/.claude/skills"
   cp -- "$HUB_DIR/harness/claude/agents/reviewer.md" "$TARGET_DIR/.claude/agents/reviewer.md"
@@ -391,10 +524,9 @@ EOF
 <!-- Core operating rules are auto-loaded from .claude/rules/ai-context-hub.md -->
 
 ## Verification & Run Commands
-- Test: `<fill in>`
-- Typecheck: `<fill in>`
-- Lint: `<fill in>`
-- Build: `<fill in>`
+- Full check script: `<fill in — shared with .ai-hub-verify and CI>`
+- Targeted test: `<fill in>`
+- Build / Static Check: `<fill in>`
 - Run / Smoke Check: `<fill in if applicable>`
 
 ## Hidden Invariants & External Constraints
@@ -423,15 +555,10 @@ EOF
 
   if [ "$WITH_HOOKS" = true ]; then
     mkdir -p -- "$TARGET_DIR/.claude/hooks"
+    cp -- "$HUB_DIR/harness/claude/hooks/session-start.sh" "$TARGET_DIR/.claude/hooks/session-start.sh"
     cp -- "$HUB_DIR/harness/claude/hooks/stop-verify.sh" "$TARGET_DIR/.claude/hooks/stop-verify.sh"
-    chmod +x "$TARGET_DIR/.claude/hooks/stop-verify.sh"
-
-    if [ ! -f "$TARGET_DIR/.claude/settings.json" ]; then
-      cp -- "$HUB_DIR/harness/claude/settings.json" "$TARGET_DIR/.claude/settings.json"
-      echo "  -> Installed .claude/hooks/stop-verify.sh and .claude/settings.json."
-    else
-      echo "  -> Installed .claude/hooks/stop-verify.sh (preserved existing .claude/settings.json; merge harness/claude/settings.json manually if needed)."
-    fi
+    chmod +x "$TARGET_DIR/.claude/hooks/session-start.sh" "$TARGET_DIR/.claude/hooks/stop-verify.sh"
+    merge_claude_settings "$TARGET_DIR/.claude/settings.json"
   fi
 
   echo "  -> Installed Claude Code reviewer subagent and $(ls -1 "$HUB_DIR/skills" | wc -l | tr -d ' ') skills."
@@ -440,10 +567,14 @@ EOF
 install_cursor() {
   echo "Installing Cursor / Grok Build adapter into $TARGET_DIR/.cursor/ ..."
 
-  # Clean up legacy v1 layout
-  rm -rf -- "$TARGET_DIR/.cursor/context"
+  # Clean up verified legacy v1 files only (never remove custom user rules)
+  if [ -f "$TARGET_DIR/.cursor/context/docs/workflows/spec-driven-development.md" ]; then
+    rm -rf -- "$TARGET_DIR/.cursor/context"
+  fi
   for legacy_mdc in api-design backend code-review database frontend git-workflow global-rules implementation-plan project-bootstrap spec-driven-dev tdd-workflow; do
-    rm -f -- "$TARGET_DIR/.cursor/rules/${legacy_mdc}.mdc"
+    if is_v1_cursor_rule "$TARGET_DIR/.cursor/rules/${legacy_mdc}.mdc"; then
+      rm -f -- "$TARGET_DIR/.cursor/rules/${legacy_mdc}.mdc"
+    fi
   done
 
   if has_managed_root_agents; then
