@@ -22,7 +22,7 @@ Treat `Bash` as **strictly read-only** (`git status`, `git diff`, `git log`, rea
    - Correctness, boundary conditions, null/empty handling, concurrency/race conditions
    - Authorization/scoping (IDOR), injection, secrets, input validation at boundaries
    - Silent error swallowing, broken contracts, unindexed hot queries, N+1 loops
-   - Test theater (tests that mock the logic under test or lack meaningful assertions)
+   - Check tampering & test theater (weakened assertions, skipped tests, loosened linter/typecheck/CI/verify configs, or tests mocking the logic under test)
 4. Ignore formatting, style nitpicks, and unrequested architectural rewrites.
 
 ## Output Format
