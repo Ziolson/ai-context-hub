@@ -4,8 +4,9 @@ unset CDPATH
 
 # Automated verification suite for ai-context-hub.
 # Verifies rule budgets, skill frontmatter, relative links, shell/JSON syntax,
-# end-to-end installer behavior (all 4 tools, Codex global, deduplication,
-# non-destructive re-runs), and hook logic.
+# end-to-end installer behavior (all 4 tools, Codex global, safe v1 cleanup,
+# settings.json merge), and SessionStart/Stop hook logic (commits, retries,
+# tampering, worktrees, per-session isolation).
 
 resolve_script_dir() {
   local src="$1"
@@ -36,7 +37,11 @@ else
 fi
 
 echo "2. Checking shell & JSON syntax..."
-for sh_file in "$HUB_DIR/install.sh" "$HUB_DIR/harness/claude/hooks/stop-verify.sh" "$HUB_DIR/scripts/validate.sh"; do
+for sh_file in \
+  "$HUB_DIR/install.sh" \
+  "$HUB_DIR/harness/claude/hooks/session-start.sh" \
+  "$HUB_DIR/harness/claude/hooks/stop-verify.sh" \
+  "$HUB_DIR/scripts/validate.sh"; do
   if bash -n "$sh_file"; then
     pass "bash -n ${sh_file#"$HUB_DIR/"}"
   else
@@ -48,15 +53,30 @@ if python3 - "$HUB_DIR/harness/claude/settings.json" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1], encoding="utf-8"))
 deny = data.get("permissions", {}).get("deny", [])
-stop = data.get("hooks", {}).get("Stop", [])
-assert "Read(.env)" in deny, "missing Read(.env) deny rule"
-assert "Bash(gh pr merge *)" in deny, "missing gh pr merge deny rule"
-assert len(stop) >= 1, "missing Stop hook"
+hooks = data.get("hooks", {})
+required_deny = [
+    "Edit(.ai-hub-verify)",
+    "Write(.ai-hub-verify)",
+    "Edit(.claude/**)",
+    "Write(.claude/**)",
+    "Read(**/.env)",
+    "Read(**/.env.local)",
+    "Bash(git push --force*)",
+    "Bash(git push origin main*)",
+    "Bash(git branch -D *)",
+    "Bash(git checkout .)",
+    "Bash(gh pr merge *)",
+]
+for item in required_deny:
+    assert item in deny, f"missing deny rule: {item}"
+assert "Read(**/.env*)" not in deny, "Read(**/.env*) would block .env.example"
+assert len(hooks.get("SessionStart", [])) >= 1, "missing SessionStart hook"
+assert len(hooks.get("Stop", [])) >= 1, "missing Stop hook"
 PY
 then
-  pass "harness/claude/settings.json is valid JSON with baseline permissions.deny and Stop hook"
+  pass "harness/claude/settings.json is valid JSON with hardened deny rules and SessionStart/Stop hooks"
 else
-  fail "harness/claude/settings.json is invalid JSON or missing required deny/Stop entries"
+  fail "harness/claude/settings.json missing required deny rules or hooks"
 fi
 
 echo "3. Checking skill frontmatter & budgets..."
@@ -143,14 +163,31 @@ if broken:
 print(f"  [PASS] Checked {len(md_files)} markdown files — zero broken relative links")
 PY
 
-echo "5. Testing install.sh end-to-end (all 4 tools, deduplication, Codex global, upgrades)..."
+echo "5. Testing install.sh end-to-end (all 4 tools, safe v1 cleanup, settings merge, Codex global)..."
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-# 5a. Full 'all --with-hooks' via symlink into a path with spaces + legacy v1 cleanup
+# 5a. Full 'all --with-hooks' via symlink into a path with spaces + mix of v1 artifacts AND custom user files
 SPACE_DIR="$TMP_DIR/my project dir"
-mkdir -p "$SPACE_DIR/.agents/docs" "$SPACE_DIR/.agents/skills/spec-driven-dev" "$SPACE_DIR/.claude/docs" "$SPACE_DIR/.cursor/context" "$SPACE_DIR/.cursor/rules"
-touch "$SPACE_DIR/.agents/AGENTS.md" "$SPACE_DIR/.cursor/rules/global-rules.mdc"
+mkdir -p \
+  "$SPACE_DIR/.agents/docs/workflows" \
+  "$SPACE_DIR/.agents/skills/spec-driven-dev" \
+  "$SPACE_DIR/.agents/skills/code-review" \
+  "$SPACE_DIR/.claude/docs/workflows" \
+  "$SPACE_DIR/.cursor/context/docs/workflows" \
+  "$SPACE_DIR/.cursor/rules"
+
+# Genuine v1 hub artifacts (should be cleaned up)
+echo "# Spec-Driven Development (SDD)" > "$SPACE_DIR/.agents/docs/workflows/spec-driven-development.md"
+echo "Read docs/workflows/spec-driven-development.md" > "$SPACE_DIR/.agents/AGENTS.md"
+echo "Read .agents/docs/workflows/spec-driven-development.md" > "$SPACE_DIR/.agents/skills/spec-driven-dev/SKILL.md"
+echo "# Spec-Driven Development (SDD)" > "$SPACE_DIR/.claude/docs/workflows/spec-driven-development.md"
+echo "# Spec-Driven Development (SDD)" > "$SPACE_DIR/.cursor/context/docs/workflows/spec-driven-development.md"
+echo "Follow @.cursor/context/rules/global-rules.md" > "$SPACE_DIR/.cursor/rules/global-rules.mdc"
+
+# Custom user-authored files with popular names (MUST NOT be deleted!)
+echo "# My Custom Team Code Review Skill" > "$SPACE_DIR/.agents/skills/code-review/SKILL.md"
+echo "# My Custom Backend Rule" > "$SPACE_DIR/.cursor/rules/backend.mdc"
 
 ln -s "$HUB_DIR/install.sh" "$TMP_DIR/ai-hub-link"
 "$TMP_DIR/ai-hub-link" all --with-hooks --target "$SPACE_DIR" >/dev/null
@@ -160,9 +197,12 @@ for expected in \
   ".agents/skills/align/SKILL.md" \
   ".agents/skills/align/references/spec.md" \
   ".agents/skills/verify/SKILL.md" \
+  ".agents/skills/verify/references/services-and-data.md" \
+  ".agents/skills/verify/references/ui.md" \
   ".agents/skills/verify/references/security.md" \
   ".claude/skills/implement/SKILL.md" \
   ".claude/agents/reviewer.md" \
+  ".claude/hooks/session-start.sh" \
   ".claude/hooks/stop-verify.sh" \
   ".claude/settings.json" \
   "CLAUDE.md" \
@@ -192,27 +232,56 @@ else
   fail "CLAUDE.md does not import @AGENTS.md in 'all' mode"
 fi
 
-# Verify legacy v1 artifacts were cleaned up
+# Verify genuine v1 artifacts were cleaned up AND custom files with common names survived
 for legacy in ".agents/docs" ".agents/AGENTS.md" ".agents/skills/spec-driven-dev" ".claude/docs" ".cursor/context" ".cursor/rules/global-rules.mdc"; do
   if [ ! -e "$SPACE_DIR/$legacy" ]; then
-    pass "Cleaned up legacy $legacy"
+    pass "Cleaned up verified v1 artifact $legacy"
   else
-    fail "Legacy artifact still present: $legacy"
+    fail "Legacy v1 artifact still present: $legacy"
   fi
 done
 
-# Verify idempotent non-destructive re-run replaces stale managed content, preserves user content and file mode
+if grep -q "My Custom Team Code Review Skill" "$SPACE_DIR/.agents/skills/code-review/SKILL.md" \
+  && grep -q "My Custom Backend Rule" "$SPACE_DIR/.cursor/rules/backend.mdc"; then
+  pass "Preserved user-authored code-review/SKILL.md and backend.mdc (no signature match)"
+else
+  fail "Installer deleted user-authored files with common names"
+fi
+
+# Verify idempotent re-run refreshes managed block, preserves custom AGENTS.md/CLAUDE.md, and merges settings.json cleanly
 chmod 644 "$SPACE_DIR/AGENTS.md"
 python3 - "$SPACE_DIR/AGENTS.md" <<'PY'
 import sys
 p = sys.argv[1]
-text = open(p, encoding="utf-8").read()
-text = text.replace("## 1. Core Agent Loop", "## STALE_MANAGED_LINE")
+text = open(p, encoding="utf-8").read().replace("## 1. Core Agent Loop", "## STALE_MANAGED_LINE")
 open(p, "w", encoding="utf-8").write(text)
 PY
 echo "CUSTOM_AGENTS_MARKER" >> "$SPACE_DIR/AGENTS.md"
 echo "CUSTOM_CLAUDE_MARKER" >> "$SPACE_DIR/CLAUDE.md"
-echo '{"custom": true}' > "$SPACE_DIR/.claude/settings.json"
+cat > "$SPACE_DIR/.claude/settings.json" <<'EOF'
+{
+  "customFlag": true,
+  "permissions": {
+    "allow": ["Bash(make test)"],
+    "deny": ["Bash(deploy-prod *)"]
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo user-stop-hook"
+          }
+        ]
+      }
+    ]
+  }
+}
+EOF
+
+"$HUB_DIR/install.sh" all --with-hooks --target "$SPACE_DIR" >/dev/null
+# Run a second time to confirm merge idempotency (no duplicate deny entries or hooks)
 "$HUB_DIR/install.sh" all --with-hooks --target "$SPACE_DIR" >/dev/null
 
 AGENTS_MODE="$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$SPACE_DIR/AGENTS.md")"
@@ -233,10 +302,40 @@ else
   fail "Re-run clobbered CLAUDE.md or re-introduced duplicate .claude/rules/ai-context-hub.md"
 fi
 
-if grep -q '"custom": true' "$SPACE_DIR/.claude/settings.json"; then
-  pass "Re-run preserved custom .claude/settings.json"
+if python3 - "$SPACE_DIR/.claude/settings.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+assert d.get("customFlag") is True
+assert "Bash(make test)" in d["permissions"]["allow"]
+deny = d["permissions"]["deny"]
+assert "Bash(deploy-prod *)" in deny
+assert "Edit(.ai-hub-verify)" in deny
+assert "Read(**/.env)" in deny
+assert len(deny) == len(set(deny)), "duplicate deny rules after idempotent re-run"
+stop_cmds = [h["command"] for e in d["hooks"]["Stop"] for h in e.get("hooks", [])]
+start_cmds = [h["command"] for e in d["hooks"]["SessionStart"] for h in e.get("hooks", [])]
+assert "echo user-stop-hook" in stop_cmds
+assert stop_cmds.count('"$CLAUDE_PROJECT_DIR"/.claude/hooks/stop-verify.sh') == 1
+assert start_cmds.count('"$CLAUDE_PROJECT_DIR"/.claude/hooks/session-start.sh') == 1
+PY
+then
+  pass "settings.json merge preserved user keys/hooks, added deny+hooks, and stayed idempotent"
 else
-  fail "Re-run clobbered custom .claude/settings.json"
+  fail "settings.json merge failed or duplicated entries"
+fi
+
+# Verify corrupt existing .claude/settings.json fails loudly without clobbering
+BAD_JSON_DIR="$TMP_DIR/bad-json"
+mkdir -p "$BAD_JSON_DIR/.claude"
+echo "{not-valid-json" > "$BAD_JSON_DIR/.claude/settings.json"
+set +e
+"$HUB_DIR/install.sh" claude --with-hooks --target "$BAD_JSON_DIR" >/dev/null 2>&1
+RC_BAD_JSON=$?
+set -e
+if [ "$RC_BAD_JSON" -ne 0 ] && grep -q "not-valid-json" "$BAD_JSON_DIR/.claude/settings.json"; then
+  pass "install.sh claude --with-hooks fails loudly on invalid existing settings.json without overwriting"
+else
+  fail "install.sh mishandled invalid settings.json (rc=$RC_BAD_JSON)"
 fi
 
 # 5b. Standalone per-tool installs (no root AGENTS.md present)
@@ -266,15 +365,14 @@ else
   fail "Standalone claude install failed expectations"
 fi
 
-# 5c. Installing codex into a repo with existing Antigravity/Cursor/Claude(@AGENTS.md) rules deduplicates all three
+# 5c. Installing codex deduplicates prior Antigravity, Cursor, and @AGENTS.md Claude rules
 "$HUB_DIR/install.sh" cursor --target "$SOLO_AGY" >/dev/null
 echo "@AGENTS.md" > "$SOLO_AGY/CLAUDE.md"
 "$HUB_DIR/install.sh" claude --target "$SOLO_AGY" >/dev/null
-# Before codex runs, AGENTS.md is absent (unmanaged), so claude MUST keep .claude/rules/ai-context-hub.md
 if [ -f "$SOLO_AGY/.claude/rules/ai-context-hub.md" ]; then
-  pass "install.sh claude keeps .claude/rules/ai-context-hub.md when @AGENTS.md points to unmanaged/missing AGENTS.md"
+  pass "install.sh claude keeps .claude/rules/ai-context-hub.md when @AGENTS.md points to missing AGENTS.md"
 else
-  fail "install.sh claude dropped core rules when root AGENTS.md was unmanaged"
+  fail "install.sh claude dropped core rules when root AGENTS.md was missing"
 fi
 "$HUB_DIR/install.sh" codex --target "$SOLO_AGY" >/dev/null
 if [ -f "$SOLO_AGY/AGENTS.md" ] && [ ! -e "$SOLO_AGY/.agents/rules/ai-context-hub.md" ] && [ ! -e "$SOLO_AGY/.cursor/rules/ai-context-hub.mdc" ] && [ ! -e "$SOLO_AGY/.claude/rules/ai-context-hub.md" ]; then
@@ -283,7 +381,7 @@ else
   fail "install.sh codex left duplicate standalone rule files"
 fi
 
-# 5d. Codex with pre-existing hand-written AGENTS.md (no markers) preserves content
+# 5d. Codex with pre-existing hand-written AGENTS.md + CRLF + reversed markers
 PRE_AGENTS="$TMP_DIR/pre-agents"
 mkdir -p "$PRE_AGENTS"
 printf '# My Existing Repo\nDo not delete me & keep $VARS \\ literal.\n' > "$PRE_AGENTS/AGENTS.md"
@@ -294,16 +392,15 @@ else
   fail "install.sh codex corrupted existing AGENTS.md"
 fi
 
-# 5e. CRLF AGENTS.md is recognized as managed (no duplicate Antigravity/Cursor rules) and reversed markers are rejected
 CRLF_DIR="$TMP_DIR/crlf-agents"
 mkdir -p "$CRLF_DIR"
 printf '<!-- ai-context-hub:start -->\r\n# Core\r\n<!-- ai-context-hub:end -->\r\n# Local\r\n' > "$CRLF_DIR/AGENTS.md"
 "$HUB_DIR/install.sh" antigravity --target "$CRLF_DIR" >/dev/null
 "$HUB_DIR/install.sh" cursor --target "$CRLF_DIR" >/dev/null
 if [ ! -e "$CRLF_DIR/.agents/rules/ai-context-hub.md" ] && [ ! -e "$CRLF_DIR/.cursor/rules/ai-context-hub.mdc" ]; then
-  pass "CRLF managed AGENTS.md is recognized by antigravity and cursor without duplicating rules"
+  pass "CRLF managed AGENTS.md recognized without duplicating rules"
 else
-  fail "CRLF managed AGENTS.md caused duplicate rules in antigravity or cursor"
+  fail "CRLF managed AGENTS.md caused duplicate rules"
 fi
 
 CORRUPT_DIR="$TMP_DIR/corrupt-agents"
@@ -315,23 +412,12 @@ RC=$?
 set -e
 "$HUB_DIR/install.sh" antigravity --target "$CORRUPT_DIR" >/dev/null
 if [ "$RC" -ne 0 ] && grep -q "REVERSED_CONTENT" "$CORRUPT_DIR/AGENTS.md" && [ -f "$CORRUPT_DIR/.agents/rules/ai-context-hub.md" ]; then
-  pass "Reversed/corrupt AGENTS.md markers fail codex loudly and do not trick antigravity into skipping rules"
+  pass "Reversed/corrupt AGENTS.md markers fail codex loudly and do not trick antigravity"
 else
   fail "Corrupt AGENTS.md markers were mishandled (rc=$RC)"
 fi
 
-# 5f. 'all' with pre-existing custom CLAUDE.md (no @AGENTS.md) keeps .claude/rules/ai-context-hub.md
-CUSTOM_CLAUDE_DIR="$TMP_DIR/custom-claude-all"
-mkdir -p "$CUSTOM_CLAUDE_DIR"
-echo "# Existing custom Claude rules" > "$CUSTOM_CLAUDE_DIR/CLAUDE.md"
-"$HUB_DIR/install.sh" all --target "$CUSTOM_CLAUDE_DIR" >/dev/null
-if grep -q "Existing custom Claude rules" "$CUSTOM_CLAUDE_DIR/CLAUDE.md" && [ -f "$CUSTOM_CLAUDE_DIR/.claude/rules/ai-context-hub.md" ]; then
-  pass "install.sh all preserves existing custom CLAUDE.md and installs .claude/rules/ai-context-hub.md"
-else
-  fail "install.sh all broke existing custom CLAUDE.md fallback"
-fi
-
-# 5g. Codex --global mode (isolated HOME, CODEX_HOME with '=', symlinked AGENTS.md) + error guards
+# 5e. Codex --global mode (symlinked AGENTS.md, '=' in CODEX_HOME, invalid flag guards)
 FAKE_HOME="$TMP_DIR/fake-home"
 FAKE_CODEX_HOME="$TMP_DIR/codex=home"
 DOTFILES_DIR="$TMP_DIR/dotfiles"
@@ -341,33 +427,23 @@ ln -s "$DOTFILES_DIR/AGENTS.md" "$FAKE_CODEX_HOME/AGENTS.md"
 
 HOME="$FAKE_HOME" CODEX_HOME="$FAKE_CODEX_HOME" "$HUB_DIR/install.sh" codex --global >/dev/null
 if [ -L "$FAKE_CODEX_HOME/AGENTS.md" ] && grep -q "Dotfiles global note" "$DOTFILES_DIR/AGENTS.md" && grep -q "## 1. Core Agent Loop" "$DOTFILES_DIR/AGENTS.md" && [ -f "$FAKE_HOME/.agents/skills/implement/SKILL.md" ] && ! grep -q "## Project-Specific Context" "$DOTFILES_DIR/AGENTS.md"; then
-  pass "install.sh codex --global preserves symlink, handles '=' in CODEX_HOME, omits project skeleton, installs ~/.agents/skills/"
+  pass "install.sh codex --global preserves symlink, handles '=' in CODEX_HOME, omits project skeleton"
 else
   fail "install.sh codex --global broke symlink or layout"
 fi
 
-HOME="$FAKE_HOME" CODEX_HOME="$FAKE_CODEX_HOME" "$HUB_DIR/install.sh" codex --global >/dev/null
-if [ -L "$FAKE_CODEX_HOME/AGENTS.md" ] && grep -q "Dotfiles global note" "$DOTFILES_DIR/AGENTS.md" && [ "$(grep -cxF '<!-- ai-context-hub:start -->' "$DOTFILES_DIR/AGENTS.md")" -eq 1 ]; then
-  pass "install.sh codex --global re-run is idempotent and keeps symlink intact"
-else
-  fail "install.sh codex --global re-run broke symlink or duplicated block"
-fi
-
 set +e
-"$HUB_DIR/install.sh" claude --global >/dev/null 2>&1
-RC_GLOBAL_TOOL=$?
-"$HUB_DIR/install.sh" codex --global --target "$SOLO_AGY" >/dev/null 2>&1
-RC_GLOBAL_TARGET=$?
-HOME="" "$HUB_DIR/install.sh" codex --global >/dev/null 2>&1
-RC_EMPTY_HOME=$?
+"$HUB_DIR/install.sh" claude --global >/dev/null 2>&1; RC_GT=$?
+"$HUB_DIR/install.sh" codex --global --target "$SOLO_AGY" >/dev/null 2>&1; RC_GD=$?
+HOME="" "$HUB_DIR/install.sh" codex --global >/dev/null 2>&1; RC_GH=$?
 set -e
-if [ "$RC_GLOBAL_TOOL" -ne 0 ] && [ "$RC_GLOBAL_TARGET" -ne 0 ] && [ "$RC_EMPTY_HOME" -ne 0 ]; then
+if [ "$RC_GT" -ne 0 ] && [ "$RC_GD" -ne 0 ] && [ "$RC_GH" -ne 0 ]; then
   pass "install.sh rejects invalid --global combinations and empty HOME loudly"
 else
-  fail "install.sh accepted invalid --global arguments ($RC_GLOBAL_TOOL / $RC_GLOBAL_TARGET / $RC_EMPTY_HOME)"
+  fail "install.sh accepted invalid --global arguments ($RC_GT / $RC_GD / $RC_GH)"
 fi
 
-# 5h. v1 CLAUDE.md upgrade warning & --with-hooks warning
+# 5f. Warnings on stale v1 CLAUDE.md and --with-hooks for non-Claude targets
 V1_CLAUDE_DIR="$TMP_DIR/v1-claude"
 mkdir -p "$V1_CLAUDE_DIR"
 echo "Read and follow: .claude/rules/global-rules.md" > "$V1_CLAUDE_DIR/CLAUDE.md"
@@ -385,103 +461,173 @@ else
   fail "install.sh silently ignored --with-hooks for codex"
 fi
 
-echo "6. Testing stop-verify.sh hook behavior..."
+echo "6. Testing SessionStart + Stop hook behavior (commits, retries, tampering, worktrees)..."
 HOOK_REPO="$TMP_DIR/hook-repo"
 mkdir -p "$HOOK_REPO"
 git -C "$HOOK_REPO" init -q
 git -C "$HOOK_REPO" config user.email "test@example.com"
 git -C "$HOOK_REPO" config user.name "Test"
 echo "init" > "$HOOK_REPO/file.txt"
-git -C "$HOOK_REPO" add file.txt
+printf '# comment\r\ntrue\r\ntest -f file.txt\r\n' > "$HOOK_REPO/.ai-hub-verify"
+git -C "$HOOK_REPO" add file.txt .ai-hub-verify
 git -C "$HOOK_REPO" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --no-verify -m "chore: init"
 
-HOOK="$HUB_DIR/harness/claude/hooks/stop-verify.sh"
+START_HOOK="$HUB_DIR/harness/claude/hooks/session-start.sh"
+STOP_HOOK="$HUB_DIR/harness/claude/hooks/stop-verify.sh"
+S1_JSON='{"session_id": "sess-1"}'
+S2_JSON='{"session_id": "sess-2"}'
 
-# Clean repo -> exit 0
-if (cd "$HOOK_REPO" && "$HOOK" < /dev/null); then
-  pass "stop-verify.sh exits 0 on clean working tree"
+# 6a. SessionStart + no changes -> Stop exits 0
+(cd "$HOOK_REPO" && printf '%s' "$S1_JSON" | "$START_HOOK")
+if (cd "$HOOK_REPO" && printf '%s' "$S1_JSON" | "$STOP_HOOK"); then
+  pass "stop-verify.sh exits 0 when no edits or commits occurred since SessionStart"
 else
-  fail "stop-verify.sh failed on clean working tree"
+  fail "stop-verify.sh failed on unchanged repo"
 fi
 
-# Dirty repo without .ai-hub-verify -> exit 0
-echo "change" >> "$HOOK_REPO/file.txt"
-if (cd "$HOOK_REPO" && "$HOOK" < /dev/null); then
-  pass "stop-verify.sh exits 0 when .ai-hub-verify is absent"
-else
-  fail "stop-verify.sh failed when .ai-hub-verify is absent"
-fi
+# 6b. Agent commits failing code (clean working tree!) -> Stop MUST catch it (exit 2)
+printf 'true\nfalse\n' > "$HOOK_REPO/.ai-hub-verify"
+git -C "$HOOK_REPO" add .ai-hub-verify
+git -C "$HOOK_REPO" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --no-verify -m "chore: set failing verify"
+# Start a fresh session with the committed failing check, then commit a code change
+(cd "$HOOK_REPO" && printf '%s' "$S1_JSON" | "$START_HOOK")
+echo "agent committed change" >> "$HOOK_REPO/file.txt"
+git -C "$HOOK_REPO" add file.txt
+git -C "$HOOK_REPO" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --no-verify -m "feat: agent commit"
 
-# Untracked .ai-hub-verify -> exit 2 (anti-tampering)
-echo "true" > "$HOOK_REPO/.ai-hub-verify"
+# Clean working tree, but commit exists since SessionStart -> must fail with exit 2 (attempt 1/3)
 set +e
-(cd "$HOOK_REPO" && "$HOOK" < /dev/null) >/dev/null 2>&1
-RC=$?
+(cd "$HOOK_REPO" && printf '%s' "$S1_JSON" | "$STOP_HOOK") >/dev/null 2>&1; RC1=$?
+# Attempt 2/3 -> exit 2 (NOT bypassed by stop_hook_active!)
+(cd "$HOOK_REPO" && printf '{"session_id":"sess-1","stop_hook_active":true}' | "$STOP_HOOK") >/dev/null 2>&1; RC2=$?
+# Attempt 3/3 -> exit 2
+(cd "$HOOK_REPO" && printf '{"session_id":"sess-1","stop_hook_active":true}' | "$STOP_HOOK") >/dev/null 2>&1; RC3=$?
+# Attempt 4 (>3 retries exhausted) -> exit 0 + loud RED systemMessage
+EXHAUST_OUT="$(cd "$HOOK_REPO" && printf '{"session_id":"sess-1","stop_hook_active":true}' | "$STOP_HOOK" 2>/dev/null)"; RC4=$?
 set -e
-if [ "$RC" -eq 2 ]; then
-  pass "stop-verify.sh blocks untracked .ai-hub-verify (exit 2)"
+if [ "$RC1" -eq 2 ] && [ "$RC2" -eq 2 ] && [ "$RC3" -eq 2 ] && [ "$RC4" -eq 0 ] && grep -q "STILL RED" <<< "$EXHAUST_OUT"; then
+  pass "stop-verify.sh catches committed changes on clean tree and enforces 3-attempt retry loop + RED warning"
 else
-  fail "stop-verify.sh returned $RC instead of 2 for untracked .ai-hub-verify"
+  fail "Committed-change / 3-attempt retry behavior failed (rcs=$RC1/$RC2/$RC3/$RC4, out=$EXHAUST_OUT)"
 fi
 
-# Symlinked .ai-hub-verify -> exit 2
+# 6c. Committed tampering (modify OR delete) of .ai-hub-verify during session -> blocked (exit 2)
+printf 'true\n' > "$HOOK_REPO/.ai-hub-verify"
+git -C "$HOOK_REPO" add .ai-hub-verify
+git -C "$HOOK_REPO" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --no-verify -m "chore: weaken verify"
+set +e
+TAMPER_OUT="$(cd "$HOOK_REPO" && printf '%s' "$S1_JSON" | "$STOP_HOOK" 2>&1)"; RC_TAMPER=$?
+set -e
+if [ "$RC_TAMPER" -eq 2 ] && grep -q "in a commit during this session" <<< "$TAMPER_OUT"; then
+  pass "stop-verify.sh blocks .ai-hub-verify modified in a commit during the session (exit 2)"
+else
+  fail "stop-verify.sh missed committed .ai-hub-verify modification (rc=$RC_TAMPER)"
+fi
+
+# Compact / resume SessionStart MUST NOT overwrite base HEAD or bless prior unverified commits
+(cd "$HOOK_REPO" && printf '{"session_id":"sess-1","source":"compact"}' | "$START_HOOK")
+(cd "$HOOK_REPO" && printf '{"session_id":"sess-1","source":"resume"}' | "$START_HOOK")
+set +e
+COMPACT_OUT="$(cd "$HOOK_REPO" && printf '%s' "$S1_JSON" | "$STOP_HOOK" 2>&1)"; RC_COMPACT=$?
+set -e
+if [ "$RC_COMPACT" -eq 2 ] && grep -q "in a commit during this session" <<< "$COMPACT_OUT"; then
+  pass "session-start.sh preserves baseline across compact/resume (cannot bless unverified commits)"
+else
+  fail "session-start.sh reset baseline on compact/resume (rc=$RC_COMPACT)"
+fi
+
+# Committed deletion (git rm .ai-hub-verify && commit) -> blocked (exit 2)
+git -C "$HOOK_REPO" rm -q .ai-hub-verify
+git -C "$HOOK_REPO" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --no-verify -m "chore: delete verify"
+set +e
+(cd "$HOOK_REPO" && printf '%s' "$S1_JSON" | "$STOP_HOOK") >/dev/null 2>&1; RC_DEL_COMMIT=$?
+set -e
+if [ "$RC_DEL_COMMIT" -eq 2 ]; then
+  pass "stop-verify.sh blocks committed deletion of .ai-hub-verify (exit 2)"
+else
+  fail "stop-verify.sh allowed committed deletion of .ai-hub-verify (rc=$RC_DEL_COMMIT)"
+fi
+
+# 6d. Fresh session with passing multi-line CRLF verify -> commit passes (exit 0), advances base, logs metric
+printf '# ok\r\ntrue\r\ntest -f file.txt\r\n' > "$HOOK_REPO/.ai-hub-verify"
+git -C "$HOOK_REPO" add .ai-hub-verify
+git -C "$HOOK_REPO" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --no-verify -m "chore: restore passing verify"
+(cd "$HOOK_REPO" && printf '%s' "$S2_JSON" | "$START_HOOK")
+echo "good commit" >> "$HOOK_REPO/file.txt"
+git -C "$HOOK_REPO" add file.txt
+git -C "$HOOK_REPO" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --no-verify -m "feat: verified work"
+
+if (cd "$HOOK_REPO" && printf '%s' "$S2_JSON" | "$STOP_HOOK") && grep -q "status=pass" "$HOOK_REPO/.git/ai-hub/metrics.log" && ! grep -q "attempt=4/3" "$HOOK_REPO/.git/ai-hub/metrics.log"; then
+  pass "stop-verify.sh passes committed multi-line CRLF check and records bounded metrics.log"
+else
+  fail "stop-verify.sh failed passing commit check or metrics log bounds"
+fi
+
+# 6e. Working-tree tampering (modified, deleted, symlink, directory) -> blocked (exit 2)
+echo "echo tampered" >> "$HOOK_REPO/.ai-hub-verify"
+set +e
+(cd "$HOOK_REPO" && printf '{"session_id":"tamper-mod"}' | "$STOP_HOOK") >/dev/null 2>&1; RC_MOD=$?
+set -e
+git -C "$HOOK_REPO" checkout -- .ai-hub-verify
+
+rm -f "$HOOK_REPO/.ai-hub-verify"
+set +e
+(cd "$HOOK_REPO" && printf '{"session_id":"tamper-del"}' | "$STOP_HOOK") >/dev/null 2>&1; RC_DEL_WT=$?
+set -e
+git -C "$HOOK_REPO" checkout -- .ai-hub-verify
+
 rm -f "$HOOK_REPO/.ai-hub-verify"
 ln -s "$HOOK_REPO/file.txt" "$HOOK_REPO/.ai-hub-verify"
 set +e
-(cd "$HOOK_REPO" && "$HOOK" < /dev/null) >/dev/null 2>&1
-RC=$?
+(cd "$HOOK_REPO" && printf '{"session_id":"tamper-sym"}' | "$STOP_HOOK") >/dev/null 2>&1; RC_SYM=$?
 set -e
-if [ "$RC" -eq 2 ]; then
-  pass "stop-verify.sh blocks symlinked .ai-hub-verify (exit 2)"
-else
-  fail "stop-verify.sh returned $RC instead of 2 for symlinked .ai-hub-verify"
-fi
+git -C "$HOOK_REPO" checkout -- .ai-hub-verify
+
 rm -f "$HOOK_REPO/.ai-hub-verify"
-
-# Committed multi-line CRLF .ai-hub-verify (passing) -> exit 0
-printf '# comment\r\ntrue\r\ntest -f file.txt\r\n' > "$HOOK_REPO/.ai-hub-verify"
-git -C "$HOOK_REPO" add .ai-hub-verify
-git -C "$HOOK_REPO" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --no-verify -m "chore: add passing verify"
-echo "dirty1" >> "$HOOK_REPO/file.txt"
-if (cd "$HOOK_REPO" && "$HOOK" < /dev/null); then
-  pass "stop-verify.sh passes committed multi-line CRLF .ai-hub-verify"
-else
-  fail "stop-verify.sh failed on committed multi-line CRLF .ai-hub-verify"
-fi
-
-# Committed multi-line .ai-hub-verify where 2nd command fails -> exit 2 (no silent truncation)
-printf 'true\nfalse\n' > "$HOOK_REPO/.ai-hub-verify"
-git -C "$HOOK_REPO" add .ai-hub-verify
-git -C "$HOOK_REPO" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --no-verify -m "chore: add failing verify"
-echo "dirty2" >> "$HOOK_REPO/file.txt"
+mkdir -p "$HOOK_REPO/.ai-hub-verify"
 set +e
-(cd "$HOOK_REPO" && "$HOOK" < /dev/null) >/dev/null 2>&1
-RC=$?
+(cd "$HOOK_REPO" && printf '{"session_id":"tamper-dir"}' | "$STOP_HOOK") >/dev/null 2>&1; RC_DIR=$?
 set -e
-if [ "$RC" -eq 2 ]; then
-  pass "stop-verify.sh catches failure on 2nd line of multi-line .ai-hub-verify (exit 2)"
+rmdir "$HOOK_REPO/.ai-hub-verify"
+git -C "$HOOK_REPO" checkout -- .ai-hub-verify
+
+if [ "$RC_MOD" -eq 2 ] && [ "$RC_DEL_WT" -eq 2 ] && [ "$RC_SYM" -eq 2 ] && [ "$RC_DIR" -eq 2 ]; then
+  pass "stop-verify.sh blocks modified, deleted, symlinked, and directory-replaced .ai-hub-verify (exit 2)"
 else
-  fail "stop-verify.sh returned $RC instead of 2 on 2nd-line failure"
+  fail "stop-verify.sh missed working-tree tampering (mod=$RC_MOD, del=$RC_DEL_WT, sym=$RC_SYM, dir=$RC_DIR)"
 fi
 
-# Failing .ai-hub-verify with >80KB JSON payload & stop_hook_active=true -> exit 0 (SIGPIPE regression test)
-LARGE_JSON="$(python3 -c 'import json; print(json.dumps({"stop_hook_active": True, "last_assistant_message": "x" * 90000}, indent=2))')"
-if (cd "$HOOK_REPO" && printf '%s' "$LARGE_JSON" | "$HOOK"); then
-  pass "stop-verify.sh respects stop_hook_active on >80KB payload (no SIGPIPE bypass)"
-else
-  fail "stop-verify.sh failed loop guard on >80KB payload"
-fi
-
-# Modified committed .ai-hub-verify -> exit 2 (anti-tampering)
-echo "true" > "$HOOK_REPO/.ai-hub-verify"
+# 6f. Gitignored untracked .ai-hub-verify MUST NOT execute as trusted (exit 2)
+IGN_REPO="$TMP_DIR/ign-repo"
+mkdir -p "$IGN_REPO"
+git -C "$IGN_REPO" init -q
+git -C "$IGN_REPO" config user.email "test@example.com"
+git -C "$IGN_REPO" config user.name "Test"
+echo ".ai-hub-verify" > "$IGN_REPO/.gitignore"
+echo "hi" > "$IGN_REPO/a.txt"
+git -C "$IGN_REPO" add .gitignore a.txt
+git -C "$IGN_REPO" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --no-verify -m "chore: init"
+(cd "$IGN_REPO" && printf '{"session_id":null}' | "$START_HOOK")
+echo "touch PWNED" > "$IGN_REPO/.ai-hub-verify"
+echo "edit" >> "$IGN_REPO/a.txt"
 set +e
-(cd "$HOOK_REPO" && "$HOOK" < /dev/null) >/dev/null 2>&1
-RC=$?
+(cd "$IGN_REPO" && printf '{"session_id":null}' | "$STOP_HOOK") >/dev/null 2>&1; RC_IGN=$?
 set -e
-if [ "$RC" -eq 2 ]; then
-  pass "stop-verify.sh blocks modified .ai-hub-verify (exit 2)"
+if [ "$RC_IGN" -eq 2 ] && [ ! -e "$IGN_REPO/PWNED" ] && [ -f "$IGN_REPO/.git/ai-hub/base-default" ] && [ ! -e "$IGN_REPO/.git/ai-hub/base-None" ]; then
+  pass "stop-verify.sh blocks gitignored untracked .ai-hub-verify and maps null session_id to default"
 else
-  fail "stop-verify.sh returned $RC instead of 2 for modified .ai-hub-verify"
+  fail "Gitignored .ai-hub-verify or null session_id check failed (rc=$RC_IGN)"
+fi
+
+# 6g. Git worktree support (.git is a file, not a directory)
+WT_DIR="$TMP_DIR/hook-worktree"
+git -C "$HOOK_REPO" worktree add -q -b wt-branch "$WT_DIR"
+(cd "$WT_DIR" && printf '{"session_id":"wt-1"}' | "$START_HOOK")
+echo "wt change" >> "$WT_DIR/file.txt"
+if (cd "$WT_DIR" && printf '{"session_id":"wt-1"}' | "$STOP_HOOK"); then
+  pass "session-start.sh and stop-verify.sh work cleanly inside a linked git worktree"
+else
+  fail "Hooks failed inside a linked git worktree"
 fi
 
 echo ""

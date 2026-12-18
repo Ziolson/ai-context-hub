@@ -1,19 +1,20 @@
 # Security — LLM Failure-Mode Checklist
 
-Check touched security-sensitive code for these high-frequency defects:
+Check touched security-sensitive code for these language- and cloud-agnostic defects:
 
 ## Auth & Secrets
-- Passwords hashed with Argon2id, bcrypt (cost >= 12), or scrypt; failed login returns a generic error (no user enumeration).
-- JWTs verify signature with explicit allowed algorithms (reject `alg: none`), check `exp`/`iss`/`aud`, keep access tokens short-lived, and never store secrets/PII in payload.
-- Session cookies use `HttpOnly`, `Secure`, `SameSite`; session IDs use CSPRNG (never `Math.random()`).
-- No secrets, tokens, or passwords in source code, URL query strings, error responses, or logs.
+- Passwords hashed with Argon2id, bcrypt (cost ≥ 12), or scrypt; failed auth returns a generic error (no account enumeration).
+- Tokens/JWTs verify signatures with an explicit algorithm allowlist (reject unsigned/`none`), validate expiry/issuer/audience, keep access tokens short-lived, and omit secrets/PII from unencrypted payloads.
+- Session IDs and tokens use a cryptographically secure RNG (CSPRNG); web session cookies set `HttpOnly`, `Secure`, `SameSite`.
+- No secrets, keys, or credentials in source code, URL query strings, error responses, or logs.
 
-## Injection & Boundary Trust
-- Parameterized queries everywhere; shell execution avoids string interpolation (use argument arrays like `execFile`/`subprocess.run([...])`, never `shell=True` with untrusted input).
-- External URLs fetched server-side are guarded against **SSRF** (block private IPs `10/8`, `172.16/12`, `192.168/16`, `127/8`, link-local `169.254.169.254`, or enforce domain allowlist).
-- File uploads validate type by **content/magic bytes** (not extension), enforce size caps, store with generated UUID names outside web root, and never execute uploaded files.
+## Injection, Path & Memory Boundaries
+- Parameterized queries everywhere; external processes spawned via explicit argument arrays without shell string interpolation.
+- File paths derived from untrusted input are canonicalized and verified to stay within the intended root directory (prevents path traversal).
+- In native/low-level languages, buffer lengths, integer arithmetic, pointer lifetimes, and deserialization bounds are checked at every untrusted boundary.
+- Server-side outbound requests to user-supplied URLs block private/loopback/link-local IP ranges (SSRF protection) or enforce an explicit host allowlist.
+- File uploads validate content/magic bytes (not just filename extension), enforce size limits, store with generated IDs outside executable roots, and never execute uploaded payloads.
 
 ## Web & Abuse Protection
-- Authenticated CORS never uses `Access-Control-Allow-Origin: *` or reflects arbitrary `Origin` headers.
-- Auth, password reset, and expensive/unauthenticated endpoints have rate limiting.
-- External inputs enforce explicit allowlist schemas and max lengths.
+- Authenticated cross-origin policies never use wildcard `*` or reflect arbitrary `Origin` headers.
+- Auth, reset, and expensive/unauthenticated entry points enforce rate limits and input size caps.

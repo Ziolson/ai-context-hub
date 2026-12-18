@@ -1,8 +1,8 @@
 # AI Context Hub
 
-Personal, lightweight agent harness and operating loop for AI-assisted coding (**Antigravity**, **Claude Code**, **Codex**, and **Cursor / Grok Build**).
+Personal, language- and cloud-agnostic agent harness and operating loop for AI-assisted engineering (**Antigravity**, **Claude Code**, **Codex**, and **Cursor / Grok Build**).
 
-Built around **context minimalism + autonomous verification loops** instead of heavy manual waterfall ceremonies.
+Built around **context minimalism + autonomous verification loops + deterministic guardrails** for any stack (TypeScript, Java, Swift, C++, Rust, Go, Python, mobile, CLI, or backend).
 
 ---
 
@@ -11,8 +11,8 @@ Built around **context minimalism + autonomous verification loops** instead of h
 ```text
 Orient (read code + find verify commands)
   → Align (only if ambiguous/risky — questions always include recommendations)
-  → Execute Loop (autonomous: edit → test/lint/typecheck → read error → fix → repeat)
-  → Verify (diff audit + domain failure-mode checklists + fresh-context review)
+  → Execute Loop (autonomous: edit → build/test/lint → read error → fix → repeat)
+  → Verify (diff audit + universal failure-mode checklists + fresh-context review on >3 files / >100 lines / high-risk areas)
   → Capture (turn recurring bugs/quirks into deterministic checks or 1-line rules)
 ```
 
@@ -26,21 +26,22 @@ Work scales to three tiers (**Small**, **Medium**, **Large**) — no spec/plan c
 ai-context-hub/
 ├── core/
 │   └── AGENTS.md                      # Always-on rules (<90 lines): loop, tiers, intent boundary, decision ladder, verification gate
-├── skills/                            # Self-contained Agent Skills (portable, zero broken links)
+├── skills/                            # Self-contained Agent Skills (portable, stack-agnostic, zero broken links)
 │   ├── align/                         # Discovery with recommendations; lean spec/progress/ADR templates in references/
-│   ├── implement/                     # Autonomous edit-verify-fix execution loop
-│   ├── verify/                        # Diff audit, fresh-context review, LLM failure-mode checklists in references/
-│   ├── bootstrap/                     # Set up project verification commands, lean local AGENTS.md, and hooks
-│   └── capture/                       # Compound learning loop (test/lint first, 1-line rule last)
+│   ├── implement/                     # Autonomous edit-verify-fix loop (behavior/E2E & property-based testing)
+│   ├── verify/                        # Diff audit, fresh-context review, universal checklists (services-and-data, ui, security, testing)
+│   ├── bootstrap/                     # Shared check script for local hook & CI, lean local AGENTS.md, CODEOWNERS
+│   └── capture/                       # Compound learning loop (deterministic check first, 1-line rule last)
 ├── harness/
 │   └── claude/
-│       ├── agents/reviewer.md         # Fresh-context read-only reviewer subagent
-│       ├── hooks/stop-verify.sh       # Opt-in Stop hook running .ai-hub-verify before Claude stops
-│       └── settings.json              # Claude Code harness template (baseline permissions.deny + Stop hook)
+│       ├── agents/reviewer.md         # Fresh-context read-only reviewer subagent (disallowedTools + max 5 minor items)
+│       ├── hooks/session-start.sh     # Records per-session base HEAD (worktree-safe) so committed edits are verified too
+│       ├── hooks/stop-verify.sh       # Opt-in Stop hook running .ai-hub-verify (3-attempt retry loop + metrics log)
+│       └── settings.json              # Claude Code harness template (baseline permissions.deny + SessionStart/Stop hooks)
 ├── scripts/
 │   └── validate.sh                    # Automated validation suite (budgets, frontmatter, links, installer, hooks)
 ├── .ai-hub-verify                     # Dogfooding: this repo's own verification command
-└── install.sh                         # Non-destructive, idempotent installer
+└── install.sh                         # Non-destructive, idempotent installer (safe v1 cleanup + settings.json merge)
 ```
 
 ---
@@ -69,7 +70,7 @@ Run from your target project root (or pass `--target <dir>`):
 | Target | Installed Files | Behavior |
 |--------|-----------------|----------|
 | `antigravity` | `.agents/rules/ai-context-hub.md`, `.agents/skills/*` | Auto-discovered by Antigravity (skips `.agents/rules/ai-context-hub.md` if managed root `AGENTS.md` exists) |
-| `claude` | `.claude/rules/ai-context-hub.md`, `.claude/skills/*`, `.claude/agents/reviewer.md`, starter `CLAUDE.md` (if absent) | Existing `CLAUDE.md` and `.claude/settings.json` are never overwritten |
+| `claude` | `.claude/rules/ai-context-hub.md`, `.claude/skills/*`, `.claude/agents/reviewer.md`, starter `CLAUDE.md` (if absent) | Existing `CLAUDE.md` is never overwritten; `--with-hooks` merges into existing `.claude/settings.json` |
 | `codex` | Managed block in root `AGENTS.md`, `.agents/skills/*` | Updates only between `<!-- ai-context-hub:start/end -->` markers; preserves all project-specific content |
 | `codex --global` | Managed block in `${CODEX_HOME:-$HOME/.codex}/AGENTS.md`, `$HOME/.agents/skills/*` | Machine-wide Codex setup without adding files to repositories |
 | `cursor` | `.cursor/rules/ai-context-hub.mdc` (`alwaysApply: true`), `.cursor/skills/*` | Self-contained, zero broken `@` paths (skips `.mdc` if managed root `AGENTS.md` exists) |
@@ -77,17 +78,21 @@ Run from your target project root (or pass `--target <dir>`):
 
 ### Opt-In Claude Code Harness (`--with-hooks`)
 
-When installed with `--with-hooks` (and `.claude/settings.json` does not already exist), the installer configures:
-1. **Baseline `permissions.deny` rules** for secrets and irreversible actions (`.env`, `.env.local`, `git * --hard*`, `git checkout -- *`, `git restore *`, `git clean *`, `git stash drop *`, `gh pr merge *`, `gh api *merge*`).
-2. **Deterministic `Stop` hook** — commit a `.ai-hub-verify` file to your project root containing its fast verification command(s), for example:
+When installed with `--with-hooks`, the installer copies `.claude/hooks/session-start.sh` and `.claude/hooks/stop-verify.sh` and merges the baseline configuration into `.claude/settings.json` (preserving any existing settings):
+
+1. **Baseline `permissions.deny` rules** for harness protection (`.ai-hub-verify`, `.claude/**`), secret env files (`**/.env`, `**/.env.local`, `**/.env.production*`, `**/.env.staging*`, `**/.env.development*`, `**/.env.secret*` — leaving `.env.example` readable), and irreversible git/PR commands (`git * --hard*`, `git checkout .`, `git checkout -- *`, `git checkout -f*`, `git restore *`, `git switch --discard-changes*`, `git clean *`, `git stash drop *`, `git branch -D *`, force pushes, pushes to `main`/`master`, `gh pr merge *`).
+2. **Deterministic `SessionStart` + `Stop` verification loop** — commit a `.ai-hub-verify` file to your project root pointing to the same check script used in CI, for example:
 
 ```bash
-npm run typecheck && npm test
+./scripts/check.sh
 ```
 
-Whenever the repo has uncommitted edits, Claude Code's `Stop` hook runs `.ai-hub-verify` automatically and feeds any failure output back into the agent loop (guarded by `stop_hook_active` to prevent infinite loops). Projects without `.ai-hub-verify` are unaffected.
+Whenever the session introduced uncommitted edits **or new commits since `SessionStart`**, `stop-verify.sh` runs `.ai-hub-verify` automatically. On failure it feeds real error output back into the agent loop for up to **3 retry attempts** (`AI_HUB_MAX_VERIFY_ATTEMPTS`), resets the counter on a green run, logs outcomes to `<git-dir>/ai-hub/metrics.log`, and surfaces an explicit RED warning if retries are exhausted. Projects without `.ai-hub-verify` are unaffected.
 
-> **Security note:** The hook rejects symlinks and refuses to run if `.ai-hub-verify` itself is untracked or modified in the working tree (preventing an agent from weakening its own gate mid-session). Only enable `--with-hooks` in repositories/branches whose committed `.ai-hub-verify` you trust.
+> **Security boundaries:**
+> - `stop-verify.sh` rejects symlinks and blocks if `.ai-hub-verify` was added or modified either in the working tree or in a commit made during the current session. Only enable `--with-hooks` in repositories/branches whose committed `.ai-hub-verify` you trust.
+> - `Read` deny rules block the `Read` tool and simple commands like `cat .env`, but wildcards (`cat .env*`), `grep -r`, `source .env`, or test/build scripts can still access local files unless **OS-level sandboxing (`/sandbox`)** is enabled in your machine-local `~/.claude/settings.json`.
+> - Protect `main` with VCS branch protection and `CODEOWNERS` on `.ai-hub-verify`, `.claude/`, CI workflows, and test/linter configs.
 
 ---
 
