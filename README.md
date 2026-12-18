@@ -1,6 +1,6 @@
 # AI Context Hub
 
-Personal, lightweight agent harness and operating loop for AI-assisted coding (Antigravity, Claude Code, Cursor).
+Personal, lightweight agent harness and operating loop for AI-assisted coding (**Antigravity**, **Claude Code**, **Codex**, and **Cursor / Grok Build**).
 
 Built around **context minimalism + autonomous verification loops** instead of heavy manual waterfall ceremonies.
 
@@ -54,9 +54,13 @@ Run from your target project root (or pass `--target <dir>`):
 /path/to/ai-context-hub/install.sh antigravity
 /path/to/ai-context-hub/install.sh claude
 /path/to/ai-context-hub/install.sh claude --with-hooks
+/path/to/ai-context-hub/install.sh codex
 /path/to/ai-context-hub/install.sh cursor
 
-# Install all adapters at once
+# Install Codex globally once for all projects (~/.codex/AGENTS.md + ~/.agents/skills/)
+/path/to/ai-context-hub/install.sh codex --global
+
+# Install all 4 tools at once (deduplicated via shared root AGENTS.md)
 /path/to/ai-context-hub/install.sh all --with-hooks --target /path/to/project
 ```
 
@@ -64,9 +68,12 @@ Run from your target project root (or pass `--target <dir>`):
 
 | Target | Installed Files | Behavior |
 |--------|-----------------|----------|
-| `antigravity` | `.agents/rules/ai-context-hub.md`, `.agents/skills/*` | Auto-discovered by Antigravity |
+| `antigravity` | `.agents/rules/ai-context-hub.md`, `.agents/skills/*` | Auto-discovered by Antigravity (skips `.agents/rules/ai-context-hub.md` if managed root `AGENTS.md` exists) |
 | `claude` | `.claude/rules/ai-context-hub.md`, `.claude/skills/*`, `.claude/agents/reviewer.md`, starter `CLAUDE.md` (if absent) | Existing `CLAUDE.md` and `.claude/settings.json` are never overwritten |
-| `cursor` | `.cursor/rules/ai-context-hub.mdc` (`alwaysApply: true`), `.cursor/skills/*` | Self-contained, zero broken `@` paths |
+| `codex` | Managed block in root `AGENTS.md`, `.agents/skills/*` | Updates only between `<!-- ai-context-hub:start/end -->` markers; preserves all project-specific content |
+| `codex --global` | Managed block in `${CODEX_HOME:-$HOME/.codex}/AGENTS.md`, `$HOME/.agents/skills/*` | Machine-wide Codex setup without adding files to repositories |
+| `cursor` | `.cursor/rules/ai-context-hub.mdc` (`alwaysApply: true`), `.cursor/skills/*` | Self-contained, zero broken `@` paths (skips `.mdc` if managed root `AGENTS.md` exists) |
+| `all` | Root `AGENTS.md` + `CLAUDE.md` (`@AGENTS.md`) + `.agents/skills/*`, `.cursor/skills/*`, `.claude/skills/*`, `.claude/agents/reviewer.md` | Single shared `AGENTS.md` feeds Codex, Antigravity, Cursor / Grok Build (Agents Window + Terminal UI), and Claude Code with zero double-loading |
 
 ### Opt-In Deterministic Stop Hook (Claude Code)
 

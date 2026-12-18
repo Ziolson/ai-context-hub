@@ -4,7 +4,8 @@ unset CDPATH
 
 # Automated verification suite for ai-context-hub.
 # Verifies rule budgets, skill frontmatter, relative links, shell/JSON syntax,
-# end-to-end installer behavior (including non-destructive re-runs), and hook logic.
+# end-to-end installer behavior (all 4 tools, Codex global, deduplication,
+# non-destructive re-runs), and hook logic.
 
 resolve_script_dir() {
   local src="$1"
@@ -133,11 +134,11 @@ if broken:
 print(f"  [PASS] Checked {len(md_files)} markdown files — zero broken relative links")
 PY
 
-echo "5. Testing install.sh end-to-end (fresh, upgrade, spaces, symlink, no-hooks, non-destructive)..."
+echo "5. Testing install.sh end-to-end (all 4 tools, deduplication, Codex global, upgrades)..."
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-# Test target path containing spaces and symlink invocation
+# 5a. Full 'all --with-hooks' via symlink into a path with spaces + legacy v1 cleanup
 SPACE_DIR="$TMP_DIR/my project dir"
 mkdir -p "$SPACE_DIR/.agents/docs" "$SPACE_DIR/.agents/skills/spec-driven-dev" "$SPACE_DIR/.claude/docs" "$SPACE_DIR/.cursor/context" "$SPACE_DIR/.cursor/rules"
 touch "$SPACE_DIR/.agents/AGENTS.md" "$SPACE_DIR/.cursor/rules/global-rules.mdc"
@@ -146,18 +147,16 @@ ln -s "$HUB_DIR/install.sh" "$TMP_DIR/ai-hub-link"
 "$TMP_DIR/ai-hub-link" all --with-hooks --target "$SPACE_DIR" >/dev/null
 
 for expected in \
-  ".agents/rules/ai-context-hub.md" \
+  "AGENTS.md" \
   ".agents/skills/align/SKILL.md" \
   ".agents/skills/align/references/spec.md" \
   ".agents/skills/verify/SKILL.md" \
   ".agents/skills/verify/references/security.md" \
-  ".claude/rules/ai-context-hub.md" \
   ".claude/skills/implement/SKILL.md" \
   ".claude/agents/reviewer.md" \
   ".claude/hooks/stop-verify.sh" \
   ".claude/settings.json" \
   "CLAUDE.md" \
-  ".cursor/rules/ai-context-hub.mdc" \
   ".cursor/skills/capture/SKILL.md"; do
   if [ -f "$SPACE_DIR/$expected" ]; then
     pass "Installed $expected (via symlink into path with spaces)"
@@ -166,11 +165,22 @@ for expected in \
   fi
 done
 
-# Starter CLAUDE.md must not double-import ai-context-hub.md
-if grep -q '@.claude/rules/ai-context-hub.md' "$SPACE_DIR/CLAUDE.md"; then
-  fail "Starter CLAUDE.md double-imports .claude/rules/ai-context-hub.md"
+# Verify zero duplicate always-on rules in 'all' mode
+for dup in \
+  ".agents/rules/ai-context-hub.md" \
+  ".cursor/rules/ai-context-hub.mdc" \
+  ".claude/rules/ai-context-hub.md"; do
+  if [ ! -e "$SPACE_DIR/$dup" ]; then
+    pass "Deduplicated $dup in 'all' mode (covered by root AGENTS.md)"
+  else
+    fail "Duplicate rule file found in 'all' mode: $dup"
+  fi
+done
+
+if grep -qxF "@AGENTS.md" "$SPACE_DIR/CLAUDE.md"; then
+  pass "CLAUDE.md imports shared @AGENTS.md in 'all' mode"
 else
-  pass "Starter CLAUDE.md avoids double-loading .claude/rules/ai-context-hub.md"
+  fail "CLAUDE.md does not import @AGENTS.md in 'all' mode"
 fi
 
 # Verify legacy v1 artifacts were cleaned up
@@ -182,15 +192,36 @@ for legacy in ".agents/docs" ".agents/AGENTS.md" ".agents/skills/spec-driven-dev
   fi
 done
 
-# Verify non-destructive re-run preserves custom CLAUDE.md and .claude/settings.json
-echo "CUSTOM_USER_MARKER" >> "$SPACE_DIR/CLAUDE.md"
+# Verify idempotent non-destructive re-run replaces stale managed content, preserves user content and file mode
+chmod 644 "$SPACE_DIR/AGENTS.md"
+python3 - "$SPACE_DIR/AGENTS.md" <<'PY'
+import sys
+p = sys.argv[1]
+text = open(p, encoding="utf-8").read()
+text = text.replace("## 1. Core Agent Loop", "## STALE_MANAGED_LINE")
+open(p, "w", encoding="utf-8").write(text)
+PY
+echo "CUSTOM_AGENTS_MARKER" >> "$SPACE_DIR/AGENTS.md"
+echo "CUSTOM_CLAUDE_MARKER" >> "$SPACE_DIR/CLAUDE.md"
 echo '{"custom": true}' > "$SPACE_DIR/.claude/settings.json"
 "$HUB_DIR/install.sh" all --with-hooks --target "$SPACE_DIR" >/dev/null
 
-if grep -q "CUSTOM_USER_MARKER" "$SPACE_DIR/CLAUDE.md"; then
-  pass "Re-run preserved custom CLAUDE.md"
+AGENTS_MODE="$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$SPACE_DIR/AGENTS.md")"
+if grep -q "CUSTOM_AGENTS_MARKER" "$SPACE_DIR/AGENTS.md" \
+  && ! grep -q "STALE_MANAGED_LINE" "$SPACE_DIR/AGENTS.md" \
+  && grep -q "## 1. Core Agent Loop" "$SPACE_DIR/AGENTS.md" \
+  && [ "$(grep -cxF '<!-- ai-context-hub:start -->' "$SPACE_DIR/AGENTS.md")" -eq 1 ] \
+  && [ "$(grep -cxF '<!-- ai-context-hub:end -->' "$SPACE_DIR/AGENTS.md")" -eq 1 ] \
+  && [ "$AGENTS_MODE" = "0o644" ]; then
+  pass "Re-run refreshed AGENTS.md managed block in-place, preserved custom content and 0644 mode"
 else
-  fail "Re-run clobbered custom CLAUDE.md"
+  fail "Re-run failed to refresh AGENTS.md cleanly or altered mode ($AGENTS_MODE)"
+fi
+
+if grep -q "CUSTOM_CLAUDE_MARKER" "$SPACE_DIR/CLAUDE.md" && [ ! -e "$SPACE_DIR/.claude/rules/ai-context-hub.md" ]; then
+  pass "Re-run preserved custom CLAUDE.md without re-introducing duplicate rule"
+else
+  fail "Re-run clobbered CLAUDE.md or re-introduced duplicate .claude/rules/ai-context-hub.md"
 fi
 
 if grep -q '"custom": true' "$SPACE_DIR/.claude/settings.json"; then
@@ -199,17 +230,135 @@ else
   fail "Re-run clobbered custom .claude/settings.json"
 fi
 
-# Verify Claude install without --with-hooks does not create hooks or settings.json
-NOHOOKS_DIR="$TMP_DIR/claude-no-hooks"
-mkdir -p "$NOHOOKS_DIR"
-"$HUB_DIR/install.sh" claude --target "$NOHOOKS_DIR" >/dev/null
-if [ ! -e "$NOHOOKS_DIR/.claude/hooks" ] && [ ! -e "$NOHOOKS_DIR/.claude/settings.json" ]; then
-  pass "install.sh claude (without --with-hooks) skips hooks and settings.json"
+# 5b. Standalone per-tool installs (no root AGENTS.md present)
+SOLO_AGY="$TMP_DIR/solo-agy"
+SOLO_CURSOR="$TMP_DIR/solo-cursor"
+SOLO_CLAUDE="$TMP_DIR/solo-claude"
+mkdir -p "$SOLO_AGY" "$SOLO_CURSOR" "$SOLO_CLAUDE"
+
+"$HUB_DIR/install.sh" antigravity --target "$SOLO_AGY" >/dev/null
+if [ -f "$SOLO_AGY/.agents/rules/ai-context-hub.md" ] && [ -f "$SOLO_AGY/.agents/skills/implement/SKILL.md" ]; then
+  pass "Standalone antigravity installs .agents/rules/ai-context-hub.md and skills"
 else
-  fail "install.sh claude unexpectedly installed hooks without --with-hooks"
+  fail "Standalone antigravity missing expected files"
 fi
 
-# Verify v1 CLAUDE.md upgrade prints warning
+"$HUB_DIR/install.sh" cursor --target "$SOLO_CURSOR" >/dev/null
+if [ -f "$SOLO_CURSOR/.cursor/rules/ai-context-hub.mdc" ] && grep -q "alwaysApply: true" "$SOLO_CURSOR/.cursor/rules/ai-context-hub.mdc"; then
+  pass "Standalone cursor installs alwaysApply .cursor/rules/ai-context-hub.mdc"
+else
+  fail "Standalone cursor missing expected .mdc rule"
+fi
+
+"$HUB_DIR/install.sh" claude --target "$SOLO_CLAUDE" >/dev/null
+if [ -f "$SOLO_CLAUDE/.claude/rules/ai-context-hub.md" ] && [ ! -e "$SOLO_CLAUDE/.claude/hooks" ] && [ ! -e "$SOLO_CLAUDE/.claude/settings.json" ] && ! grep -q '@.claude/rules/ai-context-hub.md' "$SOLO_CLAUDE/CLAUDE.md"; then
+  pass "Standalone claude (no --with-hooks) installs rules cleanly without hooks or double-import"
+else
+  fail "Standalone claude install failed expectations"
+fi
+
+# 5c. Installing codex into a repo with existing Antigravity/Cursor/Claude(@AGENTS.md) rules deduplicates all three
+"$HUB_DIR/install.sh" cursor --target "$SOLO_AGY" >/dev/null
+echo "@AGENTS.md" > "$SOLO_AGY/CLAUDE.md"
+"$HUB_DIR/install.sh" claude --target "$SOLO_AGY" >/dev/null
+# Before codex runs, AGENTS.md is absent (unmanaged), so claude MUST keep .claude/rules/ai-context-hub.md
+if [ -f "$SOLO_AGY/.claude/rules/ai-context-hub.md" ]; then
+  pass "install.sh claude keeps .claude/rules/ai-context-hub.md when @AGENTS.md points to unmanaged/missing AGENTS.md"
+else
+  fail "install.sh claude dropped core rules when root AGENTS.md was unmanaged"
+fi
+"$HUB_DIR/install.sh" codex --target "$SOLO_AGY" >/dev/null
+if [ -f "$SOLO_AGY/AGENTS.md" ] && [ ! -e "$SOLO_AGY/.agents/rules/ai-context-hub.md" ] && [ ! -e "$SOLO_AGY/.cursor/rules/ai-context-hub.mdc" ] && [ ! -e "$SOLO_AGY/.claude/rules/ai-context-hub.md" ]; then
+  pass "install.sh codex deduplicates prior Antigravity, Cursor, and @AGENTS.md Claude rule files"
+else
+  fail "install.sh codex left duplicate standalone rule files"
+fi
+
+# 5d. Codex with pre-existing hand-written AGENTS.md (no markers) preserves content
+PRE_AGENTS="$TMP_DIR/pre-agents"
+mkdir -p "$PRE_AGENTS"
+printf '# My Existing Repo\nDo not delete me & keep $VARS \\ literal.\n' > "$PRE_AGENTS/AGENTS.md"
+"$HUB_DIR/install.sh" codex --target "$PRE_AGENTS" >/dev/null
+if grep -qF 'Do not delete me & keep $VARS \ literal.' "$PRE_AGENTS/AGENTS.md" && grep -qxF '<!-- ai-context-hub:start -->' "$PRE_AGENTS/AGENTS.md"; then
+  pass "install.sh codex prepends managed block without corrupting existing AGENTS.md"
+else
+  fail "install.sh codex corrupted existing AGENTS.md"
+fi
+
+# 5e. CRLF AGENTS.md is recognized as managed (no duplicate Antigravity/Cursor rules) and reversed markers are rejected
+CRLF_DIR="$TMP_DIR/crlf-agents"
+mkdir -p "$CRLF_DIR"
+printf '<!-- ai-context-hub:start -->\r\n# Core\r\n<!-- ai-context-hub:end -->\r\n# Local\r\n' > "$CRLF_DIR/AGENTS.md"
+"$HUB_DIR/install.sh" antigravity --target "$CRLF_DIR" >/dev/null
+"$HUB_DIR/install.sh" cursor --target "$CRLF_DIR" >/dev/null
+if [ ! -e "$CRLF_DIR/.agents/rules/ai-context-hub.md" ] && [ ! -e "$CRLF_DIR/.cursor/rules/ai-context-hub.mdc" ]; then
+  pass "CRLF managed AGENTS.md is recognized by antigravity and cursor without duplicating rules"
+else
+  fail "CRLF managed AGENTS.md caused duplicate rules in antigravity or cursor"
+fi
+
+CORRUPT_DIR="$TMP_DIR/corrupt-agents"
+mkdir -p "$CORRUPT_DIR"
+printf '<!-- ai-context-hub:end -->\nREVERSED_CONTENT\n<!-- ai-context-hub:start -->\n' > "$CORRUPT_DIR/AGENTS.md"
+set +e
+"$HUB_DIR/install.sh" codex --target "$CORRUPT_DIR" >/dev/null 2>&1
+RC=$?
+set -e
+"$HUB_DIR/install.sh" antigravity --target "$CORRUPT_DIR" >/dev/null
+if [ "$RC" -ne 0 ] && grep -q "REVERSED_CONTENT" "$CORRUPT_DIR/AGENTS.md" && [ -f "$CORRUPT_DIR/.agents/rules/ai-context-hub.md" ]; then
+  pass "Reversed/corrupt AGENTS.md markers fail codex loudly and do not trick antigravity into skipping rules"
+else
+  fail "Corrupt AGENTS.md markers were mishandled (rc=$RC)"
+fi
+
+# 5f. 'all' with pre-existing custom CLAUDE.md (no @AGENTS.md) keeps .claude/rules/ai-context-hub.md
+CUSTOM_CLAUDE_DIR="$TMP_DIR/custom-claude-all"
+mkdir -p "$CUSTOM_CLAUDE_DIR"
+echo "# Existing custom Claude rules" > "$CUSTOM_CLAUDE_DIR/CLAUDE.md"
+"$HUB_DIR/install.sh" all --target "$CUSTOM_CLAUDE_DIR" >/dev/null
+if grep -q "Existing custom Claude rules" "$CUSTOM_CLAUDE_DIR/CLAUDE.md" && [ -f "$CUSTOM_CLAUDE_DIR/.claude/rules/ai-context-hub.md" ]; then
+  pass "install.sh all preserves existing custom CLAUDE.md and installs .claude/rules/ai-context-hub.md"
+else
+  fail "install.sh all broke existing custom CLAUDE.md fallback"
+fi
+
+# 5g. Codex --global mode (isolated HOME, CODEX_HOME with '=', symlinked AGENTS.md) + error guards
+FAKE_HOME="$TMP_DIR/fake-home"
+FAKE_CODEX_HOME="$TMP_DIR/codex=home"
+DOTFILES_DIR="$TMP_DIR/dotfiles"
+mkdir -p "$FAKE_HOME" "$FAKE_CODEX_HOME" "$DOTFILES_DIR"
+echo "# Dotfiles global note" > "$DOTFILES_DIR/AGENTS.md"
+ln -s "$DOTFILES_DIR/AGENTS.md" "$FAKE_CODEX_HOME/AGENTS.md"
+
+HOME="$FAKE_HOME" CODEX_HOME="$FAKE_CODEX_HOME" "$HUB_DIR/install.sh" codex --global >/dev/null
+if [ -L "$FAKE_CODEX_HOME/AGENTS.md" ] && grep -q "Dotfiles global note" "$DOTFILES_DIR/AGENTS.md" && grep -q "## 1. Core Agent Loop" "$DOTFILES_DIR/AGENTS.md" && [ -f "$FAKE_HOME/.agents/skills/implement/SKILL.md" ] && ! grep -q "## Project-Specific Context" "$DOTFILES_DIR/AGENTS.md"; then
+  pass "install.sh codex --global preserves symlink, handles '=' in CODEX_HOME, omits project skeleton, installs ~/.agents/skills/"
+else
+  fail "install.sh codex --global broke symlink or layout"
+fi
+
+HOME="$FAKE_HOME" CODEX_HOME="$FAKE_CODEX_HOME" "$HUB_DIR/install.sh" codex --global >/dev/null
+if [ -L "$FAKE_CODEX_HOME/AGENTS.md" ] && grep -q "Dotfiles global note" "$DOTFILES_DIR/AGENTS.md" && [ "$(grep -cxF '<!-- ai-context-hub:start -->' "$DOTFILES_DIR/AGENTS.md")" -eq 1 ]; then
+  pass "install.sh codex --global re-run is idempotent and keeps symlink intact"
+else
+  fail "install.sh codex --global re-run broke symlink or duplicated block"
+fi
+
+set +e
+"$HUB_DIR/install.sh" claude --global >/dev/null 2>&1
+RC_GLOBAL_TOOL=$?
+"$HUB_DIR/install.sh" codex --global --target "$SOLO_AGY" >/dev/null 2>&1
+RC_GLOBAL_TARGET=$?
+HOME="" "$HUB_DIR/install.sh" codex --global >/dev/null 2>&1
+RC_EMPTY_HOME=$?
+set -e
+if [ "$RC_GLOBAL_TOOL" -ne 0 ] && [ "$RC_GLOBAL_TARGET" -ne 0 ] && [ "$RC_EMPTY_HOME" -ne 0 ]; then
+  pass "install.sh rejects invalid --global combinations and empty HOME loudly"
+else
+  fail "install.sh accepted invalid --global arguments ($RC_GLOBAL_TOOL / $RC_GLOBAL_TARGET / $RC_EMPTY_HOME)"
+fi
+
+# 5h. v1 CLAUDE.md upgrade warning & --with-hooks warning
 V1_CLAUDE_DIR="$TMP_DIR/v1-claude"
 mkdir -p "$V1_CLAUDE_DIR"
 echo "Read and follow: .claude/rules/global-rules.md" > "$V1_CLAUDE_DIR/CLAUDE.md"
@@ -220,12 +369,11 @@ else
   fail "install.sh claude did not warn on stale v1 CLAUDE.md"
 fi
 
-# Verify --with-hooks warns when paired with cursor/antigravity
-WARN_OUT="$("$HUB_DIR/install.sh" cursor --with-hooks --target "$NOHOOKS_DIR" 2>&1)"
+WARN_OUT="$("$HUB_DIR/install.sh" codex --with-hooks --target "$SOLO_AGY" 2>&1)"
 if grep -q "Warning: --with-hooks only applies" <<< "$WARN_OUT"; then
-  pass "install.sh warns when --with-hooks is passed for cursor"
+  pass "install.sh warns when --with-hooks is passed for codex"
 else
-  fail "install.sh silently ignored --with-hooks for cursor"
+  fail "install.sh silently ignored --with-hooks for codex"
 fi
 
 echo "6. Testing stop-verify.sh hook behavior..."
