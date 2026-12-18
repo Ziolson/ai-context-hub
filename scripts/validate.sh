@@ -44,10 +44,19 @@ for sh_file in "$HUB_DIR/install.sh" "$HUB_DIR/harness/claude/hooks/stop-verify.
   fi
 done
 
-if python3 -m json.tool "$HUB_DIR/harness/claude/settings.json" >/dev/null 2>&1; then
-  pass "harness/claude/settings.json is valid JSON"
+if python3 - "$HUB_DIR/harness/claude/settings.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+deny = data.get("permissions", {}).get("deny", [])
+stop = data.get("hooks", {}).get("Stop", [])
+assert "Read(.env)" in deny, "missing Read(.env) deny rule"
+assert "Bash(gh pr merge *)" in deny, "missing gh pr merge deny rule"
+assert len(stop) >= 1, "missing Stop hook"
+PY
+then
+  pass "harness/claude/settings.json is valid JSON with baseline permissions.deny and Stop hook"
 else
-  fail "harness/claude/settings.json is invalid JSON"
+  fail "harness/claude/settings.json is invalid JSON or missing required deny/Stop entries"
 fi
 
 echo "3. Checking skill frontmatter & budgets..."

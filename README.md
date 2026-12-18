@@ -36,7 +36,7 @@ ai-context-hub/
 │   └── claude/
 │       ├── agents/reviewer.md         # Fresh-context read-only reviewer subagent
 │       ├── hooks/stop-verify.sh       # Opt-in Stop hook running .ai-hub-verify before Claude stops
-│       └── settings.json              # Claude Code hooks template
+│       └── settings.json              # Claude Code harness template (baseline permissions.deny + Stop hook)
 ├── scripts/
 │   └── validate.sh                    # Automated validation suite (budgets, frontmatter, links, installer, hooks)
 ├── .ai-hub-verify                     # Dogfooding: this repo's own verification command
@@ -75,9 +75,11 @@ Run from your target project root (or pass `--target <dir>`):
 | `cursor` | `.cursor/rules/ai-context-hub.mdc` (`alwaysApply: true`), `.cursor/skills/*` | Self-contained, zero broken `@` paths (skips `.mdc` if managed root `AGENTS.md` exists) |
 | `all` | Root `AGENTS.md` + `CLAUDE.md` (`@AGENTS.md`) + `.agents/skills/*`, `.cursor/skills/*`, `.claude/skills/*`, `.claude/agents/reviewer.md` | Single shared `AGENTS.md` feeds Codex, Antigravity, Cursor / Grok Build (Agents Window + Terminal UI), and Claude Code with zero double-loading |
 
-### Opt-In Deterministic Stop Hook (Claude Code)
+### Opt-In Claude Code Harness (`--with-hooks`)
 
-When installed with `--with-hooks`, commit a `.ai-hub-verify` file to your project root containing its fast verification command(s), for example:
+When installed with `--with-hooks` (and `.claude/settings.json` does not already exist), the installer configures:
+1. **Baseline `permissions.deny` rules** for secrets and irreversible actions (`.env`, `.env.local`, `git * --hard*`, `git checkout -- *`, `git restore *`, `git clean *`, `git stash drop *`, `gh pr merge *`, `gh api *merge*`).
+2. **Deterministic `Stop` hook** — commit a `.ai-hub-verify` file to your project root containing its fast verification command(s), for example:
 
 ```bash
 npm run typecheck && npm test

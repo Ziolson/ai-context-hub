@@ -22,7 +22,7 @@ Never report "tests pass" from memory or prior runs before your last edit.
 ## 2. Audit the Full Diff
 Run `git status` and `git diff` (or `git diff main...HEAD`) and verify:
 - **Goal compliance**: Every requirement / acceptance criterion is met; nothing out-of-scope snuck in.
-- **No shortcuts**: No silenced errors, skipped tests, `any`/`@ts-ignore` hacks, debug logs, or weakened assertions.
+- **Protect checks (no shortcuts)**: No silenced errors, skipped tests, `any`/`@ts-ignore` hacks, debug logs, weakened assertions, or loosened linter/typecheck/CI/verify configs made just to pass checks.
 - **Root-cause fix**: Shared callers are consistent; no band-aid patches.
 
 ## 3. Check Domain Failure Modes (Load Only What Applies)

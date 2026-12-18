@@ -53,7 +53,8 @@ Targets:
 Options:
   --global            Install Codex globally into \${CODEX_HOME:-\$HOME/.codex}/AGENTS.md and \$HOME/.agents/skills/
                       (supported with 'codex' only; cannot be combined with --target)
-  --with-hooks        Also install Claude Code Stop verification hook (.claude/hooks/ + settings.json if absent)
+  --with-hooks        Install Claude Code harness: Stop verification hook + baseline permissions.deny
+                      in .claude/settings.json (only if settings.json does not already exist)
   --target <dir>      Target project directory (default: current directory)
   -h, --help          Show this help message
 
@@ -218,17 +219,15 @@ sync_managed_agents_md() {
 
 ## Project-Specific Context
 
-### Verification Commands
+### Verification & Run Commands
 - Test: `<fill in>`
 - Typecheck: `<fill in>`
 - Lint: `<fill in>`
 - Build: `<fill in>`
+- Run / Smoke Check: `<fill in if applicable>`
 
-### Architecture Map
-- `<key directory or entry point>`
-
-### Project Invariants & Gotchas
-- `<add only non-obvious rules that cannot be enforced by tests/linters>`
+### Hidden Invariants & External Constraints
+- `<add only facts an agent cannot see by reading the code: external consumers, subtle gotchas, generated files>`
 EOF
       fi
     } > "$target_file"
@@ -391,17 +390,15 @@ EOF
 
 <!-- Core operating rules are auto-loaded from .claude/rules/ai-context-hub.md -->
 
-## Verification Commands
+## Verification & Run Commands
 - Test: `<fill in>`
 - Typecheck: `<fill in>`
 - Lint: `<fill in>`
 - Build: `<fill in>`
+- Run / Smoke Check: `<fill in if applicable>`
 
-## Architecture Map
-- `<key directory or entry point>`
-
-## Project Invariants & Gotchas
-- `<add only non-obvious rules that cannot be enforced by tests/linters>`
+## Hidden Invariants & External Constraints
+- `<add only facts an agent cannot see by reading the code: external consumers, subtle gotchas, generated files>`
 EOF
       echo "  -> Created starter CLAUDE.md (run the 'bootstrap' skill to fill in project commands)."
     fi
