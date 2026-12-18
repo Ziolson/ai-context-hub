@@ -5,6 +5,7 @@ description: >
   and refactoring across any language or platform. Use once the task goal is
   clear and you are ready to write code and iterate until all checks pass.
 ---
+<!-- managed-by: ai-context-hub -->
 
 # Implement (Autonomous Execution Loop)
 

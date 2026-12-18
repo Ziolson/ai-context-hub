@@ -57,19 +57,33 @@ hooks = data.get("hooks", {})
 required_deny = [
     "Edit(.ai-hub-verify)",
     "Write(.ai-hub-verify)",
+    "Edit(.ai-hub-protected)",
+    "Write(.ai-hub-protected)",
     "Edit(.claude/**)",
     "Write(.claude/**)",
     "Read(**/.env)",
     "Read(**/.env.local)",
+    "Read(**/*.pem)",
+    "Read(**/*.key)",
+    "Read(**/*.p12)",
+    "Read(**/id_rsa*)",
+    "Read(**/*.tfvars)",
+    "Read(**/.npmrc)",
+    "Read(**/kubeconfig*)",
+    "Read(**/*credentials*.json)",
+    "Read(**/*secret*.yaml)",
     "Bash(git push --force*)",
     "Bash(git push origin main*)",
     "Bash(git branch -D *)",
     "Bash(git checkout .)",
+    "Bash(git stash drop)",
+    "Bash(gh pr merge)",
     "Bash(gh pr merge *)",
 ]
 for item in required_deny:
     assert item in deny, f"missing deny rule: {item}"
-assert "Read(**/.env*)" not in deny, "Read(**/.env*) would block .env.example"
+for forbidden in ("Read(**/.env*)", "Read(**/*secret*)", "Read(**/*credentials*)"):
+    assert forbidden not in deny, f"overly broad deny rule would block source/.env.example: {forbidden}"
 assert len(hooks.get("SessionStart", [])) >= 1, "missing SessionStart hook"
 assert len(hooks.get("Stop", [])) >= 1, "missing Stop hook"
 PY
@@ -108,6 +122,12 @@ for skill_dir in "$HUB_DIR"/skills/*; do
     pass "skills/$skill_name/SKILL.md has description"
   else
     fail "skills/$skill_name/SKILL.md missing description in frontmatter"
+  fi
+
+  if tr -d '\r' < "$skill_file" | grep -qxF "<!-- managed-by: ai-context-hub -->"; then
+    pass "skills/$skill_name/SKILL.md carries managed-by marker"
+  else
+    fail "skills/$skill_name/SKILL.md missing '<!-- managed-by: ai-context-hub -->' marker"
   fi
 
   skill_lines="$(wc -l < "$skill_file" | tr -d ' ')"
@@ -628,6 +648,158 @@ if (cd "$WT_DIR" && printf '{"session_id":"wt-1"}' | "$STOP_HOOK"); then
   pass "session-start.sh and stop-verify.sh work cleanly inside a linked git worktree"
 else
   fail "Hooks failed inside a linked git worktree"
+fi
+
+# 6h. Custom user skill & broken symlink at skill path are preserved with warning without crashing
+USER_SKILL_DIR="$TMP_DIR/user-skill-repo"
+mkdir -p "$USER_SKILL_DIR/.agents/skills/verify"
+echo "# My Personal Verify Skill" > "$USER_SKILL_DIR/.agents/skills/verify/SKILL.md"
+ln -s "/nonexistent/dangling/skill" "$USER_SKILL_DIR/.agents/skills/align"
+SKILL_WARN_OUT="$("$HUB_DIR/install.sh" antigravity --target "$USER_SKILL_DIR" 2>&1)"
+if grep -q "My Personal Verify Skill" "$USER_SKILL_DIR/.agents/skills/verify/SKILL.md" \
+  && [ -L "$USER_SKILL_DIR/.agents/skills/align" ] \
+  && grep -q "Warning: skipped" <<< "$SKILL_WARN_OUT" \
+  && grep -q "3 skills (2 skipped)" <<< "$SKILL_WARN_OUT" \
+  && [ -f "$USER_SKILL_DIR/.agents/skills/implement/SKILL.md" ]; then
+  pass "install.sh preserves custom skill & dangling symlink with accurate skipped count"
+else
+  fail "install.sh mishandled custom skill or dangling symlink ($SKILL_WARN_OUT)"
+fi
+
+# 6i. Green state fingerprint cache skips redundant runs on unchanged follow-up Q&A turns, invalidates on edit
+CACHE_REPO="$TMP_DIR/cache-repo"
+COUNT_FILE="$TMP_DIR/verify-run-count"
+mkdir -p "$CACHE_REPO"
+git -C "$CACHE_REPO" init -q
+git -C "$CACHE_REPO" config user.email "test@example.com"
+git -C "$CACHE_REPO" config user.name "Test"
+echo "0" > "$COUNT_FILE"
+echo "hello" > "$CACHE_REPO/app.txt"
+printf 'n=$(cat "%s"); echo $((n + 1)) > "%s"\n' "$COUNT_FILE" "$COUNT_FILE" > "$CACHE_REPO/.ai-hub-verify"
+git -C "$CACHE_REPO" add app.txt .ai-hub-verify
+git -C "$CACHE_REPO" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --no-verify -m "chore: init cache repo"
+(cd "$CACHE_REPO" && printf '{"session_id":"cache-1"}' | "$START_HOOK")
+echo "edit 1" >> "$CACHE_REPO/app.txt"
+(cd "$CACHE_REPO" && printf '{"session_id":"cache-1"}' | "$STOP_HOOK")
+C1="$(cat "$COUNT_FILE")"
+# Second Stop with NO file changes -> cache hit, must NOT re-run verify
+(cd "$CACHE_REPO" && printf '{"session_id":"cache-1"}' | "$STOP_HOOK")
+C2="$(cat "$COUNT_FILE")"
+# Edit an untracked file -> fingerprint changes, must re-run verify
+echo "new file" > "$CACHE_REPO/extra.txt"
+(cd "$CACHE_REPO" && printf '{"session_id":"cache-1"}' | "$STOP_HOOK")
+C3="$(cat "$COUNT_FILE")"
+if [ "$C1" = "1" ] && [ "$C2" = "1" ] && [ "$C3" = "2" ]; then
+  pass "stop-verify.sh caches green state fingerprint and re-runs only when repo state changes"
+else
+  fail "Green state fingerprint cache failed (counts=$C1/$C2/$C3)"
+fi
+
+# 6j. Red-acknowledged preserves Intent Boundary after retries exhaust until files change (and clears on revert)
+RED_REPO="$TMP_DIR/red-ack-repo"
+RED_COUNT="$TMP_DIR/red-run-count"
+mkdir -p "$RED_REPO"
+git -C "$RED_REPO" init -q
+git -C "$RED_REPO" config user.email "test@example.com"
+git -C "$RED_REPO" config user.name "Test"
+echo "0" > "$RED_COUNT"
+echo "code" > "$RED_REPO/main.txt"
+printf 'n=$(cat "%s"); echo $((n + 1)) > "%s"; exit 1\n' "$RED_COUNT" "$RED_COUNT" > "$RED_REPO/.ai-hub-verify"
+git -C "$RED_REPO" add main.txt .ai-hub-verify
+git -C "$RED_REPO" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --no-verify -m "chore: init red repo"
+(cd "$RED_REPO" && printf '{"session_id":"red-1"}' | "$START_HOOK")
+echo "broken" >> "$RED_REPO/main.txt"
+set +e
+# Exhaust 2 retries (3 calls total: 1..2 exit 2, 3rd exhausts -> exit 0 + red-ack)
+(cd "$RED_REPO" && printf '{"session_id":"red-1"}' | AI_HUB_MAX_VERIFY_ATTEMPTS=2 "$STOP_HOOK") >/dev/null 2>&1; RR1=$?
+(cd "$RED_REPO" && printf '{"session_id":"red-1"}' | AI_HUB_MAX_VERIFY_ATTEMPTS=2 "$STOP_HOOK") >/dev/null 2>&1; RR2=$?
+(cd "$RED_REPO" && printf '{"session_id":"red-1"}' | AI_HUB_MAX_VERIFY_ATTEMPTS=2 "$STOP_HOOK") >/dev/null 2>&1; RR3=$?
+RC_BEFORE_QA="$(cat "$RED_COUNT")"
+# Follow-up Q&A turn with unchanged tree -> exit 0 + reminder, MUST NOT re-run verify or block
+QA_OUT="$(cd "$RED_REPO" && printf '{"session_id":"red-1"}' | AI_HUB_MAX_VERIFY_ATTEMPTS=2 "$STOP_HOOK" 2>/dev/null)"; RR_QA=$?
+RC_AFTER_QA="$(cat "$RED_COUNT")"
+# Agent edits file -> red-ack invalidated, hook MUST re-run and block with exit 2
+echo "new attempt" >> "$RED_REPO/main.txt"
+(cd "$RED_REPO" && printf '{"session_id":"red-1"}' | AI_HUB_MAX_VERIFY_ATTEMPTS=2 "$STOP_HOOK") >/dev/null 2>&1; RR_EDIT=$?
+# Reverting to clean repo clears stale attempt/red-ack state
+git -C "$RED_REPO" checkout -- main.txt
+(cd "$RED_REPO" && printf '{"session_id":"red-1"}' | AI_HUB_MAX_VERIFY_ATTEMPTS=2 "$STOP_HOOK") >/dev/null 2>&1
+set -e
+if [ "$RR1" -eq 2 ] && [ "$RR2" -eq 2 ] && [ "$RR3" -eq 0 ] && [ "$RR_QA" -eq 0 ] && [ "$RC_BEFORE_QA" = "$RC_AFTER_QA" ] && grep -q "Reminder: repository changes are STILL RED" <<< "$QA_OUT" && [ "$RR_EDIT" -eq 2 ] && [ ! -e "$RED_REPO/.git/ai-hub/red-ack-red-1" ]; then
+  pass "stop-verify.sh preserves Intent Boundary via red-acknowledged until files change and resets on clean revert"
+else
+  fail "red-acknowledged behavior failed (rcs=$RR1/$RR2/$RR3/qa=$RR_QA/edit=$RR_EDIT, counts=$RC_BEFORE_QA->$RC_AFTER_QA)"
+fi
+
+# 6k. Optional committed .ai-hub-protected blocks edits, staged-only edits, git mv renames, and commits (incl. trailing-slash dirs)
+PROT_REPO="$TMP_DIR/prot-repo"
+mkdir -p "$PROT_REPO/.github/workflows"
+git -C "$PROT_REPO" init -q
+git -C "$PROT_REPO" config user.email "test@example.com"
+git -C "$PROT_REPO" config user.name "Test"
+echo "app" > "$PROT_REPO/app.txt"
+echo "rules" > "$PROT_REPO/.swiftlint.yml"
+echo "ci" > "$PROT_REPO/.github/workflows/ci.yml"
+printf '# Protected check configs\n.github/workflows/\n./.swiftlint.yml\n' > "$PROT_REPO/.ai-hub-protected"
+git -C "$PROT_REPO" add app.txt .swiftlint.yml .github/workflows/ci.yml .ai-hub-protected
+git -C "$PROT_REPO" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --no-verify -m "chore: init protected repo"
+(cd "$PROT_REPO" && printf '{"session_id":"prot-1"}' | "$START_HOOK")
+
+# Normal file edit -> allowed (exit 0)
+echo "normal change" >> "$PROT_REPO/app.txt"
+if (cd "$PROT_REPO" && printf '{"session_id":"prot-1"}' | "$STOP_HOOK"); then
+  pass ".ai-hub-protected allows edits to non-protected source files"
+else
+  fail ".ai-hub-protected falsely blocked non-protected file"
+fi
+git -C "$PROT_REPO" checkout -- app.txt
+
+# Working-tree edit to ./.swiftlint.yml -> blocked (exit 2)
+echo "disable: all" >> "$PROT_REPO/.swiftlint.yml"
+set +e
+PROT_WT_OUT="$(cd "$PROT_REPO" && printf '{"session_id":"prot-wt"}' | "$STOP_HOOK" 2>&1)"; RC_PWT=$?
+set -e
+git -C "$PROT_REPO" checkout -- .swiftlint.yml
+
+# Staged-only index edit (worktree restored to HEAD) -> blocked (exit 2)
+echo "disable: staged" >> "$PROT_REPO/.swiftlint.yml"
+git -C "$PROT_REPO" add .swiftlint.yml
+git -C "$PROT_REPO" checkout -- .swiftlint.yml
+set +e
+PROT_IDX_OUT="$(cd "$PROT_REPO" && printf '{"session_id":"prot-idx"}' | "$STOP_HOOK" 2>&1)"; RC_PIDX=$?
+set -e
+git -C "$PROT_REPO" reset -q HEAD -- .swiftlint.yml
+
+# Rename bypass attempt (`git mv .swiftlint.yml .swiftlint.yml.off`) -> blocked (exit 2)
+git -C "$PROT_REPO" mv .swiftlint.yml .swiftlint.yml.off
+set +e
+PROT_MV_OUT="$(cd "$PROT_REPO" && printf '{"session_id":"prot-mv"}' | "$STOP_HOOK" 2>&1)"; RC_PMV=$?
+set -e
+git -C "$PROT_REPO" mv .swiftlint.yml.off .swiftlint.yml
+
+# Committed edit to .github/workflows/ci.yml on a CLEAN working tree (trailing-slash glob) -> blocked (exit 2)
+(cd "$PROT_REPO" && printf '{"session_id":"prot-commit"}' | "$START_HOOK")
+echo "skip: true" >> "$PROT_REPO/.github/workflows/ci.yml"
+git -C "$PROT_REPO" add .github/workflows/ci.yml
+git -C "$PROT_REPO" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q --no-verify -m "chore: weaken ci"
+set +e
+PROT_CM_OUT="$(cd "$PROT_REPO" && printf '{"session_id":"prot-commit"}' | "$STOP_HOOK" 2>&1)"; RC_PCM=$?
+set -e
+
+# Deleting .ai-hub-protected itself -> blocked (exit 2)
+rm -f "$PROT_REPO/.ai-hub-protected"
+set +e
+(cd "$PROT_REPO" && printf '{"session_id":"prot-del"}' | "$STOP_HOOK") >/dev/null 2>&1; RC_PDEL=$?
+set -e
+
+if [ "$RC_PWT" -eq 2 ] && grep -q ".swiftlint.yml" <<< "$PROT_WT_OUT" \
+  && [ "$RC_PIDX" -eq 2 ] && grep -q ".swiftlint.yml" <<< "$PROT_IDX_OUT" \
+  && [ "$RC_PMV" -eq 2 ] && grep -q ".swiftlint.yml" <<< "$PROT_MV_OUT" \
+  && [ "$RC_PCM" -eq 2 ] && grep -q ".github/workflows/ci.yml" <<< "$PROT_CM_OUT" \
+  && [ "$RC_PDEL" -eq 2 ]; then
+  pass ".ai-hub-protected blocks working-tree, staged-only, git-mv rename, and committed edits (incl. trailing-slash dirs) and resists deletion"
+else
+  fail ".ai-hub-protected failed (wt=$RC_PWT, idx=$RC_PIDX, mv=$RC_PMV, cm=$RC_PCM, del=$RC_PDEL)"
 fi
 
 echo ""
